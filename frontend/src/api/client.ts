@@ -1088,13 +1088,17 @@ export interface ValueHistoryMatch {
   home: string;
   away: string;
   kickoff: string | null;
+  score: string | null;
   actual: "home" | "draw" | "away";
+  hhad: "home" | "draw" | "away" | null;
+  hhad_line: number | null;
   verdict: string | null;
   best_side: string | null;
   best_ev: number | null;
   best_fp: number | null;
   hit: boolean | null;
   prediction: ValuePrediction | null;
+  picks: string | null;
   prediction_hit: boolean | null;
   ou_cheap: string | null;
   ou_hit: boolean | null;
@@ -1115,6 +1119,7 @@ export interface ValueHistoryDay {
 }
 export interface ValueHistoryResponse {
   days: number | null;
+  mode: "open" | "close";
   range: [string, string];
   summary: {
     total: number;

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getValueAnalysisHistory, computeValueAnalysis, backfillValueAnalysisPrediction, ValueHistoryResponse, ValueHistoryDay, ValueHistoryMatch } from "../api/client";
 
 const SIDE_ZH: Record<string, string> = { home: "主胜", draw: "平", away: "客胜" };
+const HHAD_ZH: Record<string, string> = { home: "让胜", draw: "让平", away: "让负" };
 
 const VERDICT_BADGE: Record<string, string> = {
   有价值: "bg-emerald-100 text-emerald-800",
@@ -31,23 +32,30 @@ function HitMark({ hit }: { hit: boolean | null }) {
   return <span className="text-gray-400">—</span>;
 }
 
+const ROW_GRID =
+  "grid grid-cols-[56px_56px_minmax(120px,1fr)_40px_52px_76px_164px_92px_48px_132px_44px] items-center gap-2";
+
 function MatchRow({ m }: { m: ValueHistoryMatch }) {
+  const ruleLabel = m.prediction?.label ?? null;
+  const picks = m.picks ?? (m.prediction?.picks?.map((p) => p.label).join(" + ") ?? null);
   return (
-    <div className="flex items-center gap-3 text-xs py-1.5 border-b border-border/50 last:border-0">
-      <span className="text-ink-muted shrink-0 w-16">{m.match_num ?? ""}</span>
-      <span className="text-moss shrink-0 w-16 truncate">{m.league ?? ""}</span>
-      <span className="text-ink font-medium truncate flex-1">
+    <div className={`${ROW_GRID} text-xs py-1.5 border-b border-border/50 last:border-0`}>
+      <span className="text-ink-muted truncate">{m.match_num ?? ""}</span>
+      <span className="text-moss truncate">{m.league ?? ""}</span>
+      <span className="text-ink font-medium truncate">
         {m.home} <span className="text-ink-muted">vs</span> {m.away}
       </span>
-      <span className="text-ink-muted shrink-0 w-10 text-right">{m.kickoff ?? ""}</span>
-      {m.verdict && (
-        <span className={`shrink-0 px-1.5 py-0.5 rounded text-[11px] font-semibold ${VERDICT_BADGE[m.verdict] ?? "bg-gray-100 text-gray-500"}`}>
+      <span className="text-ink-muted text-right">{m.kickoff ?? ""}</span>
+      {m.verdict ? (
+        <span className={`justify-self-end px-1.5 py-0.5 rounded text-[11px] font-semibold ${VERDICT_BADGE[m.verdict] ?? "bg-gray-100 text-gray-500"}`}>
           {m.verdict}
         </span>
+      ) : (
+        <span className="text-gray-400 text-right">—</span>
       )}
       {m.best_side ? (
-        <span className="shrink-0 text-ink w-24 text-right">
-          预测 {sideZh(m.best_side)}
+        <span className="text-ink text-right whitespace-nowrap">
+          {sideZh(m.best_side)}
           {m.best_ev != null && (
             <span className={m.best_ev >= 0 ? "text-emerald-600" : "text-red-500"}>
               {" "}({m.best_ev >= 0 ? "+" : ""}{(m.best_ev * 100).toFixed(1)}%)
@@ -55,18 +63,49 @@ function MatchRow({ m }: { m: ValueHistoryMatch }) {
           )}
         </span>
       ) : (
-        <span className="shrink-0 text-gray-400 w-24 text-right">无基准</span>
+        <span className="text-gray-400 text-right">无基准</span>
       )}
-      {m.prediction ? (
-        <span className="shrink-0 text-ink w-40 text-right whitespace-nowrap">
-          提取 {m.prediction.label}
+      {ruleLabel ? (
+        <span className="justify-self-end px-1.5 py-0.5 rounded bg-moss/10 text-moss border border-moss/20 text-[11px] font-semibold truncate max-w-full">
+          {ruleLabel}
         </span>
       ) : (
-        <span className="shrink-0 text-gray-400 w-40 text-right">—</span>
+        <span className="text-gray-400 text-right">—</span>
       )}
-      <span className="shrink-0 w-12 text-right"><HitMark hit={m.prediction_hit} /></span>
-      <span className="shrink-0 text-ink-muted w-16 text-right">实际 {sideZh(m.actual)}</span>
-      <span className="shrink-0 w-14 text-right"><HitMark hit={m.hit} /></span>
+      <span className="text-right whitespace-nowrap">
+        {picks ? (
+          <span className={`font-semibold ${m.prediction_hit === true ? "text-emerald-600" : m.prediction_hit === false ? "text-red-500" : "text-ink"}`}>
+            {picks}
+          </span>
+        ) : (
+          <span className="text-gray-400">—</span>
+        )}
+      </span>
+      <span className="text-right"><HitMark hit={m.prediction_hit} /></span>
+      <span className="text-right whitespace-nowrap">
+        <span className="text-ink font-semibold">{m.score ?? "—"}</span>
+        <span className="text-ink-muted"> {sideZh(m.actual)}</span>
+        {m.hhad && <span className="text-ink-muted"> / {HHAD_ZH[m.hhad]}</span>}
+      </span>
+      <span className="text-right"><HitMark hit={m.hit} /></span>
+    </div>
+  );
+}
+
+function MatchHeader() {
+  return (
+    <div className={`${ROW_GRID} text-[11px] text-ink-muted font-medium pt-2 pb-1 border-b border-border`}>
+      <span>场次</span>
+      <span>联赛</span>
+      <span>比赛</span>
+      <span className="text-right">时间</span>
+      <span className="text-right">价值判定</span>
+      <span className="text-right">价值方向</span>
+      <span className="text-right">规则</span>
+      <span className="text-right">提取结果</span>
+      <span className="text-right">命中</span>
+      <span className="text-right">实际赛果</span>
+      <span className="text-right">方向</span>
     </div>
   );
 }
@@ -101,11 +140,14 @@ function DayCard({ day }: { day: ValueHistoryDay }) {
         <span className="text-xs text-ink-muted shrink-0">{open ? "▴" : "▾"}</span>
       </button>
       {open && (
-        <div className="px-4 pb-3 border-t border-border">
+        <div className="px-4 pb-3 border-t border-border overflow-x-auto">
           {day.matches.length === 0 ? (
             <p className="text-xs text-ink-muted py-2">该日无比赛。</p>
           ) : (
-            day.matches.map((m, i) => <MatchRow key={`${m.match_num}-${i}`} m={m} />)
+            <div className="min-w-[960px]">
+              <MatchHeader />
+              {day.matches.map((m, i) => <MatchRow key={`${m.match_num}-${i}`} m={m} />)}
+            </div>
           )}
         </div>
       )}
@@ -223,6 +265,7 @@ export default function ValueHistory() {
           {data && (
             <span className="text-xs text-ink-muted">
               {data.range[0]}{data.range[1] !== data.range[0] ? ` ~ ${data.range[1]}` : ""}
+              {" · "}{data.mode === "open" ? "初盘" : "尾盘"}口径
             </span>
           )}
         </div>

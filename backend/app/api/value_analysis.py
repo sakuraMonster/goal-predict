@@ -328,14 +328,17 @@ def _rate(n: int, d: int) -> float | None:
 async def value_analysis_history(
     days: int = Query(7, description="回溯天数（默认近 7 天，1~365）"),
     date: str | None = Query(None, description="指定比赛日 YYYY-MM-DD（优先于 days）"),
+    mode: str = Query("open", description="预测提取口径：open=初盘（默认），close=尾盘"),
     db: AsyncSession = Depends(get_db),
 ):
     """价值分析历史命中统计：近 N 天每日「有价值」1X2 方向命中 + 每日预测/命中明细。
 
     口径与 /api/value-analysis 完全一致（每场取最新快照），仅对已结算场次（有比分）统计。
     命中定义：1X2 = best_side（最大 EV 方向）== 实际胜平负；大小球 = cheap_side 方向 == 实际方向。
+    预测提取默认按初盘口径（prediction_open），缺失时按冻结口径重建；mode=close 切回尾盘。
     传入 date 时仅返回该比赛日的数据（覆盖 days）。
     """
+    open_mode = (mode == "open")
     today = datetime.now(_BEIJING).date()
     if date:
         try:
@@ -412,12 +415,20 @@ async def value_analysis_history(
         elif ou_cheap == "大球":
             ou_hit = actual_over
 
-        # 预测提取 + 命中判定（预测持久化于 analysis_json；缺漏时按冻结口径重建）
-        prediction = analysis.get("prediction")
+        # 预测提取（默认初盘口径）+ 命中判定（预测持久化于 analysis_json；缺漏时按冻结口径重建）
+        if open_mode:
+            prediction = analysis.get("prediction_open")
+            if not isinstance(prediction, dict):
+                prediction = prediction_open_from_analysis(analysis)
+        else:
+            prediction = analysis.get("prediction")
+            if not isinstance(prediction, dict):
+                prediction = prediction_from_analysis(analysis)
         if not isinstance(prediction, dict):
-            prediction = prediction_from_analysis(analysis)
+            prediction = None
         hhad_line = jczq_map.get(mid).hhad_line if jczq_map.get(mid) else None
-        prediction_hit, _ = hit_prediction(prediction, hs - aw, hhad_line)
+        diff = hs - aw
+        prediction_hit, _ = hit_prediction(prediction, diff, hhad_line)
 
         matchday = (m.kickoff_time - timedelta(hours=12)).date().isoformat()
 
@@ -428,13 +439,17 @@ async def value_analysis_history(
             "home": hname or m.home_team_name,
             "away": aname or m.away_team_name,
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
+            "score": f"{hs}-{aw}",
             "actual": actual,
+            "hhad": actual_hhad(diff, hhad_line),
+            "hhad_line": hhad_line,
             "verdict": verdict,
             "best_side": best_side,
             "best_ev": round(best_ev, 4) if best_ev is not None else None,
             "best_fp": round(best_fp, 4) if best_fp is not None else None,
             "hit": hit,
             "prediction": prediction,
+            "picks": " + ".join(p.get("label", "") for p in (prediction.get("picks") or [])) if prediction else None,
             "prediction_hit": prediction_hit,
             "ou_cheap": ou_cheap,
             "ou_hit": ou_hit,
@@ -502,6 +517,7 @@ async def value_analysis_history(
 
     return {
         "days": out_days,
+        "mode": "open" if open_mode else "close",
         "range": range_days,
         "summary": {
             "total": total,

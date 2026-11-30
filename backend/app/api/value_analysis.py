@@ -792,6 +792,9 @@ def _pl_extract(analysis: dict):
         keys.append((p["market"], p["outcome"]))
         odds.append(o)
     hv = [x for x in (had.get("home"), had.get("draw"), had.get("away")) if x]
+    if not hv:
+        # 未开售胜平负（仅让球盘）时，用让球三向最低赔做高热门判定
+        hv = [x for x in (hh.get("home"), hh.get("draw"), hh.get("away")) if x]
     return {"label": pred.get("label") or "未知", "keys": keys, "odds": odds,
             "n": len(picks), "fav": min(hv) if hv else None}
 

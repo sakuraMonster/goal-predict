@@ -1007,33 +1007,70 @@ def extract_prediction(best_side, sharp_1x2, has_hhad: bool = True, mode: str = 
     }
 
 
+_HHAD_CN = {"home": "让胜", "draw": "让平", "away": "让负"}
+
+
+def extract_hhad_prediction(hhad_odds, mode: str = "close") -> Optional[dict]:
+    """竞彩未开售胜平负（强弱悬殊场次）时，用让球胜平负三向去水概率提取「前二双选」。
+
+    深盘（让球线 -2/-3）下「让平」概率最低，双选稳定落在 让胜+让负。
+    返回 None 当让球三向赔率不完整。
+    """
+    raw = _odds_dict(hhad_odds)
+    odds = {k: raw[k] for k in ("home", "draw", "away") if k in raw}
+    probs = devig(odds)
+    if not probs:
+        return None
+    order = sorted(("home", "draw", "away"), key=lambda k: -probs[k])
+    top2 = order[:2]
+    canon = [k for k in ("home", "draw", "away") if k in top2]
+    return {
+        "side": top2[0],
+        "mode": "hhad_only",
+        "fav": None,
+        "label": "让球盘-" + "/".join(_HHAD_CN[k] for k in canon),
+        "picks": [_pick("hhad", k, _HHAD_CN[k]) for k in top2],
+    }
+
+
 def prediction_from_analysis(analysis) -> Optional[dict]:
     """从已持久化的 analysis_json（冻结口径）重建预测提取结果，供回填 / 历史回测使用。
 
     analysis_json 内已含冻结的 1X2 best_side、锐利盘 1X2 赔率、竞彩让球赔率，据此重算即可，无需回源赔率快照。
+    未开售胜平负（无 1x2）时退回让球盘三向去水前二。
     """
     if not isinstance(analysis, dict):
         return None
-    m1 = (analysis.get("markets") or {}).get("1x2") or {}
+    mk = analysis.get("markets") or {}
+    m1 = mk.get("1x2") or {}
     best_side = (m1.get("value") or {}).get("best_side")
-    sharp_1x2 = m1.get("sharp_odds")
-    handicap = (analysis.get("markets") or {}).get("handicap") or {}
-    has_hhad = bool(handicap.get("jczq_odds"))
-    return extract_prediction(best_side, sharp_1x2, has_hhad)
+    handicap = mk.get("handicap") or {}
+    if not m1:
+        # 完全没有胜平负市场（竞彩未开售 HAD）→ 用让球盘三向去水前二
+        return extract_hhad_prediction(handicap.get("jczq_odds"))
+    return extract_prediction(best_side, m1.get("sharp_odds"), bool(handicap.get("jczq_odds")))
 
 
 def prediction_open_from_analysis(analysis) -> Optional[dict]:
-    """从已持久化 analysis_json 重建「初盘口径」预测提取结果（best_side 用尾盘冻结，sharp 用初盘 open_odds）。"""
+    """从已持久化 analysis_json 重建「初盘口径」预测提取结果（best_side 用尾盘冻结，sharp 用初盘 open_odds）。
+
+    未开售胜平负（无 1x2）时退回让球盘初盘三向去水前二。
+    """
     if not isinstance(analysis, dict):
         return None
-    m1 = (analysis.get("markets") or {}).get("1x2") or {}
+    mk = analysis.get("markets") or {}
+    m1 = mk.get("1x2") or {}
     best_side = (m1.get("value") or {}).get("best_side")
+    handicap = mk.get("handicap") or {}
+    if not m1:
+        # 完全没有胜平负市场（竞彩未开售 HAD）→ 用让球盘初盘三向去水前二
+        return extract_hhad_prediction(
+            handicap.get("open_jczq_odds") or handicap.get("jczq_odds"), mode="open"
+        )
     open_odds = m1.get("open_odds")
     if not open_odds:
         return None
-    handicap = (analysis.get("markets") or {}).get("handicap") or {}
-    has_hhad = bool(handicap.get("jczq_odds"))
-    return extract_prediction(best_side, open_odds, has_hhad, mode="open")
+    return extract_prediction(best_side, open_odds, bool(handicap.get("jczq_odds")), mode="open")
 
 
 def actual_hhad(diff: int, hhad_line) -> Optional[str]:
@@ -1151,9 +1188,16 @@ def analyze_match(
         markets["handicap"] = {
             "name": f"让球({line_label})" if line_label is not None else "让球",
             "jczq_odds": hhad,
+            "open_jczq_odds": _odds_dict((jczq_early or {}).get("hhad")),
             "value": {"verdict": "仅风险", "reason": "竞彩让球为欧盘3-way，锐利盘为亚盘2-way，口径不对齐，无法估值"},
             "risk": assemble_risk(flags),
         }
+
+    # --- 未开售胜平负（强弱悬殊场次）：用让球盘三向去水前二提取双选 ---
+    if not had and hhad:
+        prediction = extract_hhad_prediction(hhad)
+        _hhad_open = (jczq_early or {}).get("hhad") if isinstance(jczq_early, dict) else None
+        prediction_open = extract_hhad_prediction(_hhad_open or hhad, mode="open")
 
     # --- 大小球方向：价值 + 风险 ---
     if ttg:

@@ -15,6 +15,7 @@ import {
   PredictionLabelMatchesResponse,
 } from "../api/client";
 import ValueHistory from "./ValueHistory";
+import ValueParlay from "./ValueParlay";
 import { useToast } from "../components/Toast";
 
 const SIDE_ZH: Record<string, string> = { home: "主胜", draw: "平", away: "客胜" };
@@ -304,7 +305,7 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
 }
 
 export default function ValueAnalysis() {
-  const [tab, setTab] = useState<"day" | "history">("day");
+  const [tab, setTab] = useState<"day" | "history" | "parlay">("day");
   const [date, setDate] = useState<string>(beijingToday);
   const [data, setData] = useState<ValueAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -495,6 +496,12 @@ export default function ValueAnalysis() {
           className={`px-4 py-2 text-sm ${tab === "history" ? "text-moss font-semibold border-b-2 border-moss" : "text-ink-muted hover:text-ink"}`}
         >
           历史报告
+        </button>
+        <button
+          onClick={() => setTab("parlay")}
+          className={`px-4 py-2 text-sm ${tab === "parlay" ? "text-moss font-semibold border-b-2 border-moss" : "text-ink-muted hover:text-ink"}`}
+        >
+          串关方案
         </button>
       </div>
 
@@ -719,6 +726,7 @@ export default function ValueAnalysis() {
       )}
 
       {tab === "history" && <ValueHistory />}
+      {tab === "parlay" && <ValueParlay />}
     </div>
   );
 }

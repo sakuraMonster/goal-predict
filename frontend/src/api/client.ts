@@ -1191,4 +1191,178 @@ export interface PredictionLabelMatchesResponse {
 export const getPredictionLabelMatches = (params: { label: string; days?: number; mode?: "close" | "open" }) =>
   api.get("/value-analysis/prediction-label-matches", { params }).then((r) => r.data as PredictionLabelMatchesResponse);
 
+// ===== 价值分析 · 串关方案 =====
+export interface VParlayPick {
+  market: string;
+  outcome: string;
+  label: string;
+  odds: number;
+}
+export interface VParlaySingle {
+  market: string;
+  outcome: string;
+  label: string;
+  odds: number;
+  hit: boolean | null;
+  rate: number | null;
+}
+export interface VParlayLeg {
+  match_id: number;
+  match_num: string | null;
+  league: string | null;
+  home: string;
+  away: string;
+  kickoff: string | null;
+  score: string | null;
+  rule: string;
+  rule_rate: number | null;
+  narrow_rate: number | null;
+  narrow_option: string | null;
+  picks: VParlayPick[];
+  hit: boolean | null;
+  single?: VParlaySingle;
+}
+export interface VParlayPlanA {
+  target_roi: number;
+  tickets: number;
+  parlay_odds: number;
+  hit_roi: number;
+  single: VParlayLeg;
+  double: VParlayLeg;
+  hit: boolean | null;
+  payout: number | null;
+}
+export interface VParlayPlanB {
+  target_roi: number;
+  tickets: number;
+  parlay_odds: number;
+  hit_roi: number;
+  leg1: VParlayLeg;
+  leg2: VParlayLeg;
+  hit: boolean | null;
+  payout: number | null;
+}
+export interface VParlayDistItem {
+  option: string;
+  count: number;
+  rate: number;
+}
+export interface VParlayStatMeta {
+  n: number;
+  hit_dist: VParlayDistItem[];
+  result_had: Record<string, number>;
+  result_hhad: Record<string, number>;
+}
+export interface VParlayPoolSingle extends VParlayStatMeta {
+  match_id: number;
+  match_num: string | null;
+  league: string | null;
+  home: string;
+  away: string;
+  rule: string;
+  option: string;
+  odds: number;
+  rate: number;
+  rule_rate: number;
+  narrow_rate: number;
+  picks: VParlayPick[];
+  pref: number;
+  score?: string | null;
+  actual?: string | null;
+  hhad?: string | null;
+  selected_A: boolean;
+  selected_B: boolean;
+  hit: boolean | null;
+}
+export interface VParlayPoolDouble extends VParlayStatMeta {
+  match_id: number;
+  match_num: string | null;
+  league: string | null;
+  home: string;
+  away: string;
+  rule: string;
+  picks: VParlayPick[];
+  rate: number;
+  rule_rate: number;
+  narrow_rate: number;
+  min_odds: number;
+  pref: number;
+  feasible_A?: boolean;
+  score?: string | null;
+  actual?: string | null;
+  hhad?: string | null;
+  selected_A: boolean;
+  hit: boolean | null;
+}
+export interface VParlayResponse {
+  date: string;
+  mode: "open";
+  model_n: number;
+  computed: boolean;
+  rules: { min_n: number; fav_min: number; roi_A: number; roi_B: number; window_days: number; low_leagues: string[]; big5: string[] };
+  plans: { A: VParlayPlanA | null; B: VParlayPlanB | null };
+  pools: { singles: VParlayPoolSingle[]; doubles: VParlayPoolDouble[] };
+  message: string | null;
+}
+export const getValueAnalysisParlay = (params?: { date?: string; window_days?: number }) =>
+  api.get("/value-analysis/parlay", { params }).then((r) => r.data as VParlayResponse);
+
+export interface VParlayHistSingleLeg {
+  match_num: string | null;
+  home: string;
+  away: string;
+  league: string | null;
+  rule: string;
+  option: string;
+  odds: number;
+  hit?: boolean | null;
+}
+export interface VParlayHistDoubleLeg {
+  match_num: string | null;
+  home: string;
+  away: string;
+  league: string | null;
+  rule: string;
+  min_odds: number;
+}
+export interface VParlayHistA {
+  parlay_odds: number;
+  hit_roi: number;
+  hit: boolean;
+  payout: number;
+  single: VParlayHistSingleLeg;
+  double: VParlayHistDoubleLeg;
+}
+export interface VParlayHistB {
+  parlay_odds: number;
+  hit_roi: number;
+  hit: boolean;
+  payout: number;
+  leg1: VParlayHistSingleLeg;
+  leg2: VParlayHistSingleLeg;
+}
+export interface VParlayHistoryItem {
+  date: string;
+  A: VParlayHistA | null;
+  B: VParlayHistB | null;
+}
+export interface VParlayHistSummary {
+  days: number;
+  hit: number;
+  hit_rate: number;
+  tickets: number;
+  turnover: number;
+  payout: number;
+  roi: number;
+}
+export interface VParlayHistoryResponse {
+  days: number;
+  window_days: number;
+  count: number;
+  summary: { A: VParlayHistSummary; B: VParlayHistSummary };
+  items: VParlayHistoryItem[];
+}
+export const getValueAnalysisParlayHistory = (params?: { days?: number; window_days?: number }) =>
+  api.get("/value-analysis/parlay/history", { params }).then((r) => r.data as VParlayHistoryResponse);
+
 export default api;

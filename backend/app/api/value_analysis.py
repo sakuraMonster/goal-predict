@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query
@@ -724,4 +725,555 @@ async def prediction_label_matches(
         "hit": hit,
         "rate": _rate(hit, n),
         "matches": matches,
+    }
+
+
+# ===========================================================================
+# 串关方案（固化规则）
+#   初盘提取 → 收窄单选(原始收窄命中率) / 双选原样(原始规则命中率)
+#   排除高热门(竞彩最低赔<1.60) → 第三档(日职/日乙/韩K)严格次选 → 两腿不同联赛
+#   → 五大优先 → 同率时主导赔率更低(隐含概率更高)优先
+#   方案A：1单选+1双选(2注) ROI≥2.0（串≥4.0）；方案B：2单选(1注) ROI≥3.5（串≥3.5）
+# ===========================================================================
+_PL_MIN_N = 15
+_PL_FAV = 1.60
+_PL_ROI_A = 2.0
+_PL_ROI_B = 3.5
+_PL_LOW = ("日职", "日乙", "韩K")
+_PL_BIG5 = ("英超", "西甲", "意甲", "德甲", "法甲")
+_PL_CN = {"home": "主", "draw": "平", "away": "客"}
+
+
+def _pl_f(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pl_pref(league: str | None) -> int:
+    lg = league or ""
+    if any(x in lg for x in _PL_LOW):
+        return 0
+    if any(x in lg for x in _PL_BIG5):
+        return 2
+    return 1
+
+
+def _pl_pick_hit(pick: dict, diff: int, line) -> bool | None:
+    if pick.get("market") == "had":
+        act = "home" if diff > 0 else ("draw" if diff == 0 else "away")
+        return act == pick.get("outcome")
+    if line is None:
+        return None
+    adj = diff + float(line)
+    act = "home" if adj > 0 else ("draw" if adj == 0 else "away")
+    return act == pick.get("outcome")
+
+
+def _pl_extract(analysis: dict):
+    if not isinstance(analysis, dict):
+        return None
+    pred = analysis.get("prediction_open")
+    if not isinstance(pred, dict):
+        pred = prediction_open_from_analysis(analysis)
+    if not isinstance(pred, dict) or not pred.get("picks"):
+        return None
+    mk = analysis.get("markets") or {}
+    had = {k: _pl_f(v) for k, v in ((mk.get("1x2") or {}).get("jczq_odds") or {}).items()}
+    hh = {k: _pl_f(v) for k, v in ((mk.get("handicap") or {}).get("jczq_odds") or {}).items()}
+    picks = pred["picks"]
+    keys, odds = [], []
+    for p in picks:
+        src = had if p.get("market") == "had" else hh
+        o = src.get(p.get("outcome"))
+        if o is None or o <= 1.0:
+            return None
+        keys.append((p["market"], p["outcome"]))
+        odds.append(o)
+    hv = [x for x in (had.get("home"), had.get("draw"), had.get("away")) if x]
+    return {"label": pred.get("label") or "未知", "keys": keys, "odds": odds,
+            "n": len(picks), "fav": min(hv) if hv else None}
+
+
+def _pl_line_sq():
+    return (
+        select(JczqPlayOddsSnapshot.hhad_line)
+        .where(JczqPlayOddsSnapshot.match_id == Match.id)
+        .order_by(JczqPlayOddsSnapshot.snapshot_time.desc())
+        .limit(1)
+        .correlate(Match)
+        .scalar_subquery()
+    )
+
+
+async def _pl_build_model(db, before_day, window_days: int = 180):
+    """按截止日建模：默认取近 window_days 天（不含当天）已结算快照；window_days<=0 表示全部历史。"""
+    line_sq = _pl_line_sq()
+    conds = [
+        Match.home_score.is_not(None),
+        Match.away_score.is_not(None),
+        ValueAnalysisSnapshot.matchday_date < before_day,
+    ]
+    if window_days and window_days > 0:
+        conds.append(ValueAnalysisSnapshot.matchday_date >= before_day - timedelta(days=window_days))
+    res = await db.execute(
+        select(ValueAnalysisSnapshot.analysis_json, Match.home_score, Match.away_score, line_sq)
+        .join(Match, Match.id == ValueAnalysisSnapshot.match_id)
+        .where(*conds)
+    )
+    st = defaultdict(lambda: {"n": 0, "any": 0, "pk": defaultdict(int),
+                              "res_had": defaultdict(int), "res_hhad": defaultdict(int)})
+    for a, hs, aw, line in res.all():
+        lg = _pl_extract(a)
+        if not lg:
+            continue
+        diff = int(hs) - int(aw)
+        ln = _pl_f(line)
+        hits = [_pl_pick_hit({"market": k[0], "outcome": k[1]}, diff, ln) for k in lg["keys"]]
+        if any(h is None for h in hits):
+            continue
+        e = st[lg["label"]]
+        e["n"] += 1
+        e["any"] += int(any(hits))
+        for k, h in zip(lg["keys"], hits):
+            if h:
+                e["pk"][k] += 1
+        act = "home" if diff > 0 else ("draw" if diff == 0 else "away")
+        e["res_had"][act] += 1
+        if ln is not None:
+            adj = diff + ln
+            e["res_hhad"]["home" if adj > 0 else ("draw" if adj == 0 else "away")] += 1
+    model = {}
+    for lb, e in st.items():
+        n = e["n"]
+        dom = max(e["pk"], key=lambda k: e["pk"][k]) if e["pk"] else None
+        dh = e["pk"][dom] if dom else 0
+        model[lb] = {"n": n, "any_raw": e["any"] / n, "dom": dom, "dom_raw": dh / n,
+                     "pk": dict(e["pk"]), "res_had": dict(e["res_had"]), "res_hhad": dict(e["res_hhad"])}
+    return model, sum(v["n"] for v in model.values())
+
+
+async def _pl_day_legs(db, start_ts, end_ts):
+    line_sq = _pl_line_sq()
+    HomeTeam = aliased(Team, name="home_team")
+    AwayTeam = aliased(Team, name="away_team")
+    res = await db.execute(
+        select(Match, HomeTeam.name_zh, AwayTeam.name_zh, League.name_zh,
+               ValueAnalysisSnapshot.analysis_json, line_sq)
+        .outerjoin(HomeTeam, HomeTeam.id == Match.home_team_id)
+        .outerjoin(AwayTeam, AwayTeam.id == Match.away_team_id)
+        .outerjoin(League, League.id == Match.league_id)
+        .outerjoin(ValueAnalysisSnapshot, ValueAnalysisSnapshot.match_id == Match.id)
+        .where(Match.kickoff_time >= start_ts, Match.kickoff_time < end_ts)
+        .order_by(Match.kickoff_time.asc(), Match.id.asc())
+    )
+    legs = []
+    for m, hname, aname, lname, a, line in res.all():
+        lg = _pl_extract(a)
+        if not lg:
+            continue
+        hs, aw = m.home_score, m.away_score
+        settled = hs is not None and aw is not None
+        ln = _pl_f(line)
+        actual = hhad = None
+        if settled:
+            diff = int(hs) - int(aw)
+            actual = "home" if diff > 0 else ("draw" if diff == 0 else "away")
+            if ln is not None:
+                adj = diff + ln
+                hhad = "home" if adj > 0 else ("draw" if adj == 0 else "away")
+            hits = [_pl_pick_hit({"market": k[0], "outcome": k[1]}, diff, ln) for k in lg["keys"]]
+            if any(h is None for h in hits):
+                continue
+            any_hit = any(hits)
+        else:
+            hits = [None] * lg["n"]
+            any_hit = None
+        league = lname or getattr(m, "league_name", None)
+        legs.append({
+            "match_id": int(m.id), "match_num": m.match_num, "league": league,
+            "home": hname or m.home_team_name, "away": aname or m.away_team_name,
+            "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
+            "score": f"{hs}-{aw}" if settled else None,
+            "actual": actual, "hhad": hhad,
+            "label": lg["label"], "keys": lg["keys"], "odds": lg["odds"],
+            "hits": hits, "any": any_hit, "fav": lg["fav"], "n": lg["n"],
+            "pref": _pl_pref(league),
+        })
+    return legs
+
+
+def _pl_single_of(lg, model):
+    m = model.get(lg["label"])
+    if not m or not m["dom"]:
+        return None
+    for k, o, h in zip(lg["keys"], lg["odds"], lg["hits"]):
+        if k == m["dom"]:
+            return k, o, h
+    return None
+
+
+def _pl_pick(legs, model, need_double, target_roi):
+    singles, doubles = [], []
+    for lg in legs:
+        m = model.get(lg["label"])
+        if not m or m["n"] < _PL_MIN_N:
+            continue
+        if lg["fav"] is not None and lg["fav"] < _PL_FAV:
+            continue
+        s = _pl_single_of(lg, model)
+        if s:
+            singles.append({"leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
+                            "rate": m["dom_raw"], "pref": lg["pref"]})
+        if lg["n"] == 2:
+            doubles.append({"leg": lg, "rate": m["any_raw"],
+                            "minodds": min(lg["odds"]), "pref": lg["pref"]})
+    best = None
+    if need_double:
+        feas = [(s, d) for s in singles for d in doubles
+                if s["leg"]["match_id"] != d["leg"]["match_id"]
+                and s["odds"] * d["minodds"] >= target_roi * 2]
+        nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
+        feas = nonlow or feas
+        diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
+        use = diff or feas
+        for s, d in use:
+            sc = (round(s["rate"], 4), s["pref"], -round(s["odds"], 4),
+                  round(d["rate"], 4), d["pref"], -round(d["minodds"], 4))
+            if best is None or sc > best[0]:
+                best = (sc, s, d)
+    else:
+        feas = []
+        for i in range(len(singles)):
+            for j in range(i + 1, len(singles)):
+                a, b = singles[i], singles[j]
+                if a["leg"]["match_id"] != b["leg"]["match_id"] and a["odds"] * b["odds"] >= target_roi:
+                    feas.append((a, b))
+        nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
+        feas = nonlow or feas
+        diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
+        use = diff or feas
+        for a, b in use:
+            hi, lo = (a, b) if a["rate"] >= b["rate"] else (b, a)
+            sc = (round(lo["rate"], 4), round(hi["rate"], 4),
+                  hi["pref"] + lo["pref"], -round(hi["odds"], 4), -round(lo["odds"], 4))
+            if best is None or sc > best[0]:
+                best = (sc, a, b)
+    return best, singles, doubles
+
+
+def _pl_meta(m):
+    """规则统计元数据：样本量、命中选项分布、实际胜平负/让球分布。"""
+    n = (m or {}).get("n") or 0
+    nn = max(1, n)
+    hit_dist = [{"option": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
+                 "count": c, "rate": round(c / nn, 4)}
+                for k, c in sorted(((m or {}).get("pk") or {}).items(), key=lambda x: -x[1])]
+    return {"n": n, "hit_dist": hit_dist,
+            "result_had": dict((m or {}).get("res_had") or {}),
+            "result_hhad": dict((m or {}).get("res_hhad") or {})}
+
+
+def _pl_leg_out(lg, model):
+    m = model.get(lg["label"]) or {}
+    return {
+        "match_id": lg["match_id"], "match_num": lg["match_num"], "league": lg["league"],
+        "home": lg["home"], "away": lg["away"], "kickoff": lg["kickoff"], "score": lg["score"],
+        "rule": lg["label"], "rule_rate": m.get("any_raw"), "narrow_rate": m.get("dom_raw"),
+        "narrow_option": (("%s·%s" % ("胜平负" if (m.get("dom") or ("", ""))[0] == "had" else "让球",
+                                      _PL_CN.get((m.get("dom") or ("", ""))[1], "")))
+                          if m.get("dom") else None),
+        "picks": [{"market": k[0], "outcome": k[1],
+                   "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
+                   "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
+        "hit": lg["any"],
+    }
+
+
+@router.get("/parlay")
+async def value_analysis_parlay(
+    date: str | None = Query(None, description="比赛日 YYYY-MM-DD（北京时间），缺省=今天"),
+    window_days: int = Query(180, description="命中率统计窗口天数（不含当天）；0=全部历史"),
+    db: AsyncSession = Depends(get_db),
+):
+    """价值分析·串关方案（固化规则每日出单：方案A 单选+双选 / 方案B 双单选）。"""
+    day = datetime.now(_BEIJING).date()
+    if date:
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d").date()
+        except ValueError:
+            return {"error": "date 需为 YYYY-MM-DD 格式"}
+    window_days = max(0, min(window_days, 730))
+    start_ts = datetime.combine(day, datetime.min.time()) + timedelta(hours=12)
+    end_ts = start_ts + timedelta(days=1)
+
+    model, model_n = await _pl_build_model(db, day, window_days)
+    legs = await _pl_day_legs(db, start_ts, end_ts)
+
+    plans = {"A": None, "B": None}
+    pools = {"singles": [], "doubles": []}
+    if legs:
+        bA, singles, doubles = _pl_pick(legs, model, True, _PL_ROI_A)
+        bB, _, _ = _pl_pick(legs, model, False, _PL_ROI_B)
+
+        if bA:
+            _, s, d = bA
+            sl, dl = s["leg"], d["leg"]
+            parlay = s["odds"] * d["minodds"]
+            dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
+            hit = (bool(s["hit"]) and dl["any"]) if (s["hit"] is not None and dl["any"] is not None) else None
+            plans["A"] = {
+                "target_roi": _PL_ROI_A, "tickets": 2, "parlay_odds": round(parlay, 3),
+                "hit_roi": round(parlay / 2, 3),
+                "single": {**_pl_leg_out(sl, model), "hit": s["hit"], "single": {
+                    "market": s["key"][0], "outcome": s["key"][1],
+                    "label": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
+                    "odds": s["odds"], "hit": s["hit"], "rate": s["rate"]}},
+                "double": _pl_leg_out(dl, model),
+                "hit": hit,
+                "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3) if hit is not None else None,
+            }
+        if bB:
+            _, a, b = bB
+            parlay = a["odds"] * b["odds"]
+            hit = (bool(a["hit"]) and bool(b["hit"])) if (a["hit"] is not None and b["hit"] is not None) else None
+            def _soleg(x):
+                lg = x["leg"]
+                return {**_pl_leg_out(lg, model), "hit": x["hit"], "single": {
+                    "market": x["key"][0], "outcome": x["key"][1],
+                    "label": ("胜平负·" if x["key"][0] == "had" else "让球·") + _PL_CN.get(x["key"][1], x["key"][1]),
+                    "odds": x["odds"], "hit": x["hit"], "rate": x["rate"]}}
+            plans["B"] = {
+                "target_roi": _PL_ROI_B, "tickets": 1, "parlay_odds": round(parlay, 3),
+                "hit_roi": round(parlay, 3), "leg1": _soleg(a), "leg2": _soleg(b),
+                "hit": hit, "payout": round(parlay, 3) if hit else (0.0 if hit is not None else None),
+            }
+
+        a_sel = plans["A"]["single"]["match_id"] if plans["A"] else None
+        a_dbl = plans["A"]["double"]["match_id"] if plans["A"] else None
+        b_sel = {plans["B"]["leg1"]["match_id"], plans["B"]["leg2"]["match_id"]} if plans["B"] else set()
+        a_single_odds = bA[1]["odds"] if bA else None
+
+        def _s_item(s):
+            lg = s["leg"]
+            m = model.get(lg["label"]) or {}
+            return {
+                "match_id": lg["match_id"], "match_num": lg["match_num"], "league": lg["league"],
+                "home": lg["home"], "away": lg["away"], "rule": lg["label"],
+                "option": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
+                "odds": s["odds"], "rate": round(s["rate"], 4),
+                "rule_rate": round(m.get("any_raw", 0), 4), "narrow_rate": round(m.get("dom_raw", 0), 4),
+                "picks": [{"market": k[0], "outcome": k[1],
+                           "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
+                           "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
+                **_pl_meta(m), "pref": s["pref"],
+                "score": lg.get("score"), "actual": lg.get("actual"), "hhad": lg.get("hhad"),
+                "selected_A": lg["match_id"] == a_sel, "selected_B": lg["match_id"] in b_sel,
+                "hit": s["hit"],
+            }
+
+        def _d_item(d):
+            lg = d["leg"]
+            m = model.get(lg["label"]) or {}
+            feas = a_single_odds is not None and (d["minodds"] * a_single_odds) >= _PL_ROI_A * 2
+            return {
+                "match_id": lg["match_id"], "match_num": lg["match_num"], "league": lg["league"],
+                "home": lg["home"], "away": lg["away"], "rule": lg["label"],
+                "picks": [{"market": k[0], "outcome": k[1],
+                           "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
+                           "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
+                "rate": round(d["rate"], 4),
+                "rule_rate": round(m.get("any_raw", 0), 4),
+                "narrow_rate": round(m.get("dom_raw", 0), 4),
+                **_pl_meta(m), "min_odds": d["minodds"], "pref": d["pref"],
+                "feasible_A": feas,
+                "score": lg.get("score"), "actual": lg.get("actual"), "hhad": lg.get("hhad"),
+                "selected_A": lg["match_id"] == a_dbl, "hit": lg["any"],
+            }
+
+        s_items = sorted((_s_item(s) for s in singles), key=lambda x: (-round(x["rate"], 4), -x["pref"], x["odds"]))
+        s_top = list(s_items[:5])
+        for mid in ({a_sel} | b_sel):
+            if mid and all(x["match_id"] != mid for x in s_top):
+                cand = next((x for x in s_items if x["match_id"] == mid), None)
+                if cand:
+                    s_top.append(cand)
+        pools["singles"] = s_top
+
+        d_items = sorted(
+            (_d_item(d) for d in doubles),
+            key=lambda x: (0 if x["feasible_A"] else 1, -round(x["rate"], 4), -x["pref"], x["min_odds"]),
+        )
+        d_top = list(d_items[:5])
+        if a_dbl and all(x["match_id"] != a_dbl for x in d_top):
+            cand = next((x for x in d_items if x["match_id"] == a_dbl), None)
+            if cand:
+                d_top.append(cand)
+        pools["doubles"] = d_top
+
+    return {
+        "date": day.isoformat(),
+        "mode": "open",
+        "model_n": model_n,
+        "computed": len(legs) > 0,
+        "rules": {
+            "min_n": _PL_MIN_N, "fav_min": _PL_FAV,
+            "roi_A": _PL_ROI_A, "roi_B": _PL_ROI_B, "window_days": window_days,
+            "low_leagues": list(_PL_LOW), "big5": list(_PL_BIG5),
+        },
+        "plans": plans,
+        "pools": pools,
+        "message": None if legs else "当日无价值分析快照；请先在「当日分析」点“计算”。",
+    }
+
+
+async def _pl_legs_range(db, start_day, end_day):
+    """加载 [start_day, end_day) 内已结算的腿（含比分/让球线/联赛/赔率），供历史聚合与逐日建模。"""
+    line_sq = _pl_line_sq()
+    HomeTeam = aliased(Team, name="home_team")
+    AwayTeam = aliased(Team, name="away_team")
+    res = await db.execute(
+        select(ValueAnalysisSnapshot.matchday_date, Match,
+               HomeTeam.name_zh, AwayTeam.name_zh, League.name_zh,
+               ValueAnalysisSnapshot.analysis_json, line_sq)
+        .join(Match, Match.id == ValueAnalysisSnapshot.match_id)
+        .outerjoin(HomeTeam, HomeTeam.id == Match.home_team_id)
+        .outerjoin(AwayTeam, AwayTeam.id == Match.away_team_id)
+        .outerjoin(League, League.id == Match.league_id)
+        .where(
+            Match.home_score.is_not(None),
+            Match.away_score.is_not(None),
+            ValueAnalysisSnapshot.matchday_date >= start_day,
+            ValueAnalysisSnapshot.matchday_date < end_day,
+        )
+        .order_by(ValueAnalysisSnapshot.matchday_date.asc(), Match.id.asc())
+    )
+    legs = []
+    for md, m, hname, aname, lname, a, line in res.all():
+        lg = _pl_extract(a)
+        if not lg:
+            continue
+        diff = int(m.home_score) - int(m.away_score)
+        ln = _pl_f(line)
+        hits = [_pl_pick_hit({"market": k[0], "outcome": k[1]}, diff, ln) for k in lg["keys"]]
+        if any(h is None for h in hits):
+            continue
+        league = lname or getattr(m, "league_name", None)
+        legs.append({
+            "d": md.isoformat(), "match_id": int(m.id), "match_num": m.match_num, "league": league,
+            "home": hname or m.home_team_name, "away": aname or m.away_team_name,
+            "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
+            "score": f"{m.home_score}-{m.away_score}",
+            "label": lg["label"], "keys": lg["keys"], "odds": lg["odds"],
+            "hits": hits, "any": any(hits), "fav": lg["fav"], "n": lg["n"], "pref": _pl_pref(league),
+        })
+    return legs
+
+
+def _pl_model_from(legs):
+    """内存中按腿构建规则模型（用于历史逐日窗口，避免重复读库）。"""
+    st = defaultdict(lambda: {"n": 0, "any": 0, "pk": defaultdict(int)})
+    for x in legs:
+        e = st[x["label"]]
+        e["n"] += 1
+        e["any"] += int(x["any"])
+        for k, h in zip(x["keys"], x["hits"]):
+            if h:
+                e["pk"][k] += 1
+    model = {}
+    for lb, e in st.items():
+        n = e["n"]
+        dom = max(e["pk"], key=lambda k: e["pk"][k]) if e["pk"] else None
+        dh = e["pk"][dom] if dom else 0
+        model[lb] = {"n": n, "any_raw": e["any"] / n, "dom": dom, "dom_raw": dh / n}
+    return model
+
+
+def _pl_hist_row(ds, bA, bB):
+    row = {"date": ds, "A": None, "B": None}
+    if bA:
+        _, s, d = bA
+        sl, dl = s["leg"], d["leg"]
+        parlay = s["odds"] * d["minodds"]
+        dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
+        hit = bool(s["hit"]) and dl["any"]
+        row["A"] = {
+            "parlay_odds": round(parlay, 3), "hit_roi": round(parlay / 2, 3),
+            "hit": hit, "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3),
+            "single": {"match_num": sl["match_num"], "home": sl["home"], "away": sl["away"], "league": sl["league"],
+                       "rule": sl["label"], "option": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
+                       "odds": s["odds"]},
+            "double": {"match_num": dl["match_num"], "home": dl["home"], "away": dl["away"], "league": dl["league"],
+                       "rule": dl["label"], "min_odds": d["minodds"]},
+        }
+    if bB:
+        _, a, b = bB
+        la, lb_ = a["leg"], b["leg"]
+        parlay = a["odds"] * b["odds"]
+        hit = bool(a["hit"]) and bool(b["hit"])
+        row["B"] = {
+            "parlay_odds": round(parlay, 3), "hit_roi": round(parlay, 3),
+            "hit": hit, "payout": round(parlay, 3) if hit else 0.0,
+            "leg1": {"match_num": la["match_num"], "home": la["home"], "away": la["away"], "league": la["league"],
+                     "rule": la["label"], "option": ("胜平负·" if a["key"][0] == "had" else "让球·") + _PL_CN.get(a["key"][1], a["key"][1]),
+                     "odds": a["odds"], "hit": a["hit"]},
+            "leg2": {"match_num": lb_["match_num"], "home": lb_["home"], "away": lb_["away"], "league": lb_["league"],
+                     "rule": lb_["label"], "option": ("胜平负·" if b["key"][0] == "had" else "让球·") + _PL_CN.get(b["key"][1], b["key"][1]),
+                     "odds": b["odds"], "hit": b["hit"]},
+        }
+    return row
+
+
+@router.get("/parlay/history")
+async def value_analysis_parlay_history(
+    days: int = Query(14, description="最近多少个比赛日（1~60）"),
+    window_days: int = Query(180, description="命中率统计窗口天数（不含当天）；0=全部历史"),
+    db: AsyncSession = Depends(get_db),
+):
+    """串关方案历史：逐日按窗口建模出单（A/B）+ 结果。点击某日再调 /parlay 拿候选池详情。"""
+    days = max(1, min(days, 60))
+    window_days = max(0, min(window_days, 730))
+    today = datetime.now(_BEIJING).date()
+    legs = await _pl_legs_range(db, datetime(2000, 1, 1).date(), today + timedelta(days=1))
+    by_day = defaultdict(list)
+    for x in legs:
+        by_day[x["d"]].append(x)
+    all_days = sorted(by_day.keys())
+    sel_days = all_days[-days:]
+    items = []
+    for ds in reversed(sel_days):
+        day = datetime.strptime(ds, "%Y-%m-%d").date()
+        if window_days > 0:
+            lo = (day - timedelta(days=window_days)).isoformat()
+            pool = [x for x in legs if lo <= x["d"] < ds]
+        else:
+            pool = [x for x in legs if x["d"] < ds]
+        model = _pl_model_from(pool)
+        daylegs = by_day[ds]
+        bA, _, _ = _pl_pick(daylegs, model, True, _PL_ROI_A)
+        bB, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_B)
+        items.append(_pl_hist_row(ds, bA, bB))
+    def _summ(key, tickets):
+        d_ = h_ = 0
+        to = po = 0.0
+        for it in items:
+            p = it[key]
+            if not p:
+                continue
+            d_ += 1
+            if p["hit"]:
+                h_ += 1
+            to += tickets
+            po += p["payout"] or 0.0
+        return {
+            "days": d_, "hit": h_, "hit_rate": round(h_ / d_, 4) if d_ else 0.0,
+            "tickets": tickets, "turnover": round(to, 3), "payout": round(po, 3),
+            "roi": round(po / to, 4) if to else 0.0,
+        }
+
+    return {
+        "days": days, "window_days": window_days, "count": len(items),
+        "summary": {"A": _summ("A", 2), "B": _summ("B", 1)},
+        "items": items,
     }

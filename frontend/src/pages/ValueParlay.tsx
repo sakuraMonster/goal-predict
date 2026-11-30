@@ -226,8 +226,8 @@ function DetailBody({ data }: { data: VParlayResponse }) {
 }
 
 const WIN_OPTIONS = [
-  { v: 180, label: "近180天" },
   { v: 90, label: "近90天" },
+  { v: 180, label: "近180天" },
   { v: 365, label: "近365天" },
   { v: 0, label: "全部历史" },
 ];
@@ -235,7 +235,7 @@ const WIN_OPTIONS = [
 export default function ValueParlay({ date: dateProp }: { date?: string }) {
   const [view, setView] = useState<"day" | "history">("day");
   const [date, setDate] = useState<string>(dateProp ?? beijingToday);
-  const [win, setWin] = useState<number>(180);
+  const [win, setWin] = useState<number>(90);
   const [data, setData] = useState<VParlayResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

@@ -317,6 +317,7 @@ export default function ValueAnalysis() {
   const [labelMatches, setLabelMatches] = useState<PredictionLabelMatchesResponse | null>(null);
   const [labelMatchesLoading, setLabelMatchesLoading] = useState(false);
   const [oddsMode, setOddsMode] = useState<"close" | "open">("open");
+  const [statDays, setStatDays] = useState<number>(90);
   const { toast } = useToast();
 
   const copyLabelName = useCallback(async (text: string) => {
@@ -344,11 +345,11 @@ export default function ValueAnalysis() {
 
   useEffect(() => {
     let alive = true;
-    getPredictionLabelStats({ days: 180, mode: oddsMode })
+    getPredictionLabelStats({ days: statDays, mode: oddsMode })
       .then((d) => { if (alive) setLabelStats(d); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [oddsMode]);
+  }, [oddsMode, statDays]);
 
   useEffect(() => {
     if (!selectedLabel) {
@@ -357,12 +358,12 @@ export default function ValueAnalysis() {
     }
     let alive = true;
     setLabelMatchesLoading(true);
-    getPredictionLabelMatches({ label: selectedLabel, days: 180, mode: oddsMode })
+    getPredictionLabelMatches({ label: selectedLabel, days: statDays, mode: oddsMode })
       .then((d) => { if (alive) setLabelMatches(d); })
       .catch(() => { if (alive) setLabelMatches(null); })
       .finally(() => { if (alive) setLabelMatchesLoading(false); });
     return () => { alive = false; };
-  }, [selectedLabel, oddsMode]);
+  }, [selectedLabel, oddsMode, statDays]);
 
   useEffect(() => {
     let alive = true;
@@ -528,19 +529,30 @@ export default function ValueAnalysis() {
                   </span>
                 </div>
               </div>
-              <div className="inline-flex rounded border border-border overflow-hidden text-xs shrink-0">
-                <button
-                  onClick={() => setOddsMode("close")}
-                  className={`px-3 py-1.5 ${oddsMode === "close" ? "bg-moss text-white" : "bg-white text-ink-muted hover:bg-highlight/30"}`}
+              <div className="flex items-center gap-2 shrink-0">
+                <select
+                  value={statDays}
+                  onChange={(e) => setStatDays(Number(e.target.value))}
+                  className="border border-border rounded px-2 py-1.5 text-xs text-ink bg-white"
+                  title="规则标签命中率统计天数"
                 >
-                  尾盘
-                </button>
-                <button
-                  onClick={() => setOddsMode("open")}
-                  className={`px-3 py-1.5 ${oddsMode === "open" ? "bg-moss text-white" : "bg-white text-ink-muted hover:bg-highlight/30"}`}
-                >
-                  初盘
-                </button>
+                  <option value={90}>近90天</option>
+                  <option value={180}>近180天</option>
+                </select>
+                <div className="inline-flex rounded border border-border overflow-hidden text-xs shrink-0">
+                  <button
+                    onClick={() => setOddsMode("close")}
+                    className={`px-3 py-1.5 ${oddsMode === "close" ? "bg-moss text-white" : "bg-white text-ink-muted hover:bg-highlight/30"}`}
+                  >
+                    尾盘
+                  </button>
+                  <button
+                    onClick={() => setOddsMode("open")}
+                    className={`px-3 py-1.5 ${oddsMode === "open" ? "bg-moss text-white" : "bg-white text-ink-muted hover:bg-highlight/30"}`}
+                  >
+                    初盘
+                  </button>
+                </div>
               </div>
             </div>
           )}

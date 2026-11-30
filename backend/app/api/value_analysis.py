@@ -541,7 +541,7 @@ async def value_analysis_history(
 
 @router.get("/prediction-label-stats")
 async def prediction_label_stats(
-    days: int = Query(180, description="回溯天数（默认近 180 天，1~365）"),
+    days: int = Query(90, description="回溯天数（默认近 90 天，1~365）"),
     mode: str = Query("close", description="口径：close=尾盘，open=初盘"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -628,7 +628,7 @@ async def prediction_label_stats(
 @router.get("/prediction-label-matches")
 async def prediction_label_matches(
     label: str = Query(..., description="规则标签"),
-    days: int = Query(180, description="回溯天数（默认近 180 天，1~365）"),
+    days: int = Query(90, description="回溯天数（默认近 90 天，1~365）"),
     mode: str = Query("close", description="口径：close=尾盘，open=初盘"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1009,7 +1009,7 @@ def _pl_leg_out(lg, model):
 @router.get("/parlay")
 async def value_analysis_parlay(
     date: str | None = Query(None, description="比赛日 YYYY-MM-DD（北京时间），缺省=今天"),
-    window_days: int = Query(180, description="命中率统计窗口天数（不含当天）；0=全部历史"),
+    window_days: int = Query(90, description="命中率统计窗口天数（不含当天）；0=全部历史"),
     db: AsyncSession = Depends(get_db),
 ):
     """价值分析·串关方案（固化规则每日出单：方案A 单选+双选 / 方案B 双单选）。"""
@@ -1246,7 +1246,7 @@ def _pl_hist_row(ds, bA, bB):
 @router.get("/parlay/history")
 async def value_analysis_parlay_history(
     days: int = Query(14, description="最近多少个比赛日（1~60）"),
-    window_days: int = Query(180, description="命中率统计窗口天数（不含当天）；0=全部历史"),
+    window_days: int = Query(90, description="命中率统计窗口天数（不含当天）；0=全部历史"),
     db: AsyncSession = Depends(get_db),
 ):
     """串关方案历史：逐日按窗口建模出单（A/B）+ 结果。点击某日再调 /parlay 拿候选池详情。"""

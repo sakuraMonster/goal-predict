@@ -1267,6 +1267,7 @@ export interface VParlayPoolSingle extends VParlayStatMeta {
   narrow_rate: number;
   picks: VParlayPick[];
   pref: number;
+  deep?: boolean;
   score?: string | null;
   actual?: string | null;
   hhad?: string | null;
@@ -1288,6 +1289,7 @@ export interface VParlayPoolDouble extends VParlayStatMeta {
   min_odds: number;
   pref: number;
   feasible_A?: boolean;
+  deep?: boolean;
   score?: string | null;
   actual?: string | null;
   hhad?: string | null;

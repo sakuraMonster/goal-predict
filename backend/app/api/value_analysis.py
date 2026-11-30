@@ -795,7 +795,8 @@ def _pl_extract(analysis: dict):
     if not hv:
         # 未开售胜平负（仅让球盘）时，用让球三向最低赔做高热门判定
         hv = [x for x in (hh.get("home"), hh.get("draw"), hh.get("away")) if x]
-    return {"label": pred.get("label") or "未知", "keys": keys, "odds": odds,
+    return {"label": pred.get("label") or "未知", "mode": pred.get("mode"),
+            "keys": keys, "odds": odds,
             "n": len(picks), "fav": min(hv) if hv else None}
 
 
@@ -903,6 +904,7 @@ async def _pl_day_legs(db, start_ts, end_ts):
             "label": lg["label"], "keys": lg["keys"], "odds": lg["odds"],
             "hits": hits, "any": any_hit, "fav": lg["fav"], "n": lg["n"],
             "pref": _pl_pref(league),
+            "deep_hhad": lg.get("mode") == "hhad_only",
         })
     return legs
 
@@ -925,44 +927,54 @@ def _pl_pick(legs, model, need_double, target_roi):
             continue
         if lg["fav"] is not None and lg["fav"] < _PL_FAV:
             continue
+        deep = bool(lg.get("deep_hhad"))
         s = _pl_single_of(lg, model)
         if s:
             singles.append({"leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
-                            "rate": m["dom_raw"], "pref": lg["pref"]})
+                            "rate": m["dom_raw"], "pref": lg["pref"], "deep": deep})
         if lg["n"] == 2:
             doubles.append({"leg": lg, "rate": m["any_raw"],
-                            "minodds": min(lg["odds"]), "pref": lg["pref"]})
-    best = None
-    if need_double:
-        feas = [(s, d) for s in singles for d in doubles
-                if s["leg"]["match_id"] != d["leg"]["match_id"]
-                and s["odds"] * d["minodds"] >= target_roi * 2]
-        nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
-        feas = nonlow or feas
-        diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
-        use = diff or feas
-        for s, d in use:
-            sc = (round(s["rate"], 4), s["pref"], -round(s["odds"], 4),
-                  round(d["rate"], 4), d["pref"], -round(d["minodds"], 4))
-            if best is None or sc > best[0]:
-                best = (sc, s, d)
-    else:
-        feas = []
-        for i in range(len(singles)):
-            for j in range(i + 1, len(singles)):
-                a, b = singles[i], singles[j]
-                if a["leg"]["match_id"] != b["leg"]["match_id"] and a["odds"] * b["odds"] >= target_roi:
-                    feas.append((a, b))
-        nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
-        feas = nonlow or feas
-        diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
-        use = diff or feas
-        for a, b in use:
-            hi, lo = (a, b) if a["rate"] >= b["rate"] else (b, a)
-            sc = (round(lo["rate"], 4), round(hi["rate"], 4),
-                  hi["pref"] + lo["pref"], -round(hi["odds"], 4), -round(lo["odds"], 4))
-            if best is None or sc > best[0]:
-                best = (sc, a, b)
+                            "minodds": min(lg["odds"]), "pref": lg["pref"], "deep": deep})
+
+    def _solve(ss, dd):
+        best = None
+        if need_double:
+            feas = [(s, d) for s in ss for d in dd
+                    if s["leg"]["match_id"] != d["leg"]["match_id"]
+                    and s["odds"] * d["minodds"] >= target_roi * 2]
+            nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
+            feas = nonlow or feas
+            diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
+            use = diff or feas
+            for s, d in use:
+                sc = (round(s["rate"], 4), s["pref"], -round(s["odds"], 4),
+                      round(d["rate"], 4), d["pref"], -round(d["minodds"], 4))
+                if best is None or sc > best[0]:
+                    best = (sc, s, d)
+        else:
+            feas = []
+            for i in range(len(ss)):
+                for j in range(i + 1, len(ss)):
+                    a, b = ss[i], ss[j]
+                    if a["leg"]["match_id"] != b["leg"]["match_id"] and a["odds"] * b["odds"] >= target_roi:
+                        feas.append((a, b))
+            nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
+            feas = nonlow or feas
+            diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
+            use = diff or feas
+            for a, b in use:
+                hi, lo = (a, b) if a["rate"] >= b["rate"] else (b, a)
+                sc = (round(lo["rate"], 4), round(hi["rate"], 4),
+                      hi["pref"] + lo["pref"], -round(hi["odds"], 4), -round(lo["odds"], 4))
+                if best is None or sc > best[0]:
+                    best = (sc, a, b)
+        return best
+
+    # 深盘让球（竞彩未开售胜平负）仅作兜底：优先只用常规场次组合，不足时才纳入
+    best = _solve([s for s in singles if not s["deep"]],
+                  [d for d in doubles if not d["deep"]])
+    if best is None:
+        best = _solve(singles, doubles)
     return best, singles, doubles
 
 
@@ -1071,6 +1083,7 @@ async def value_analysis_parlay(
                            "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
                            "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
                 **_pl_meta(m), "pref": s["pref"],
+                "deep": bool(s.get("deep")),
                 "score": lg.get("score"), "actual": lg.get("actual"), "hhad": lg.get("hhad"),
                 "selected_A": lg["match_id"] == a_sel, "selected_B": lg["match_id"] in b_sel,
                 "hit": s["hit"],
@@ -1090,12 +1103,13 @@ async def value_analysis_parlay(
                 "rule_rate": round(m.get("any_raw", 0), 4),
                 "narrow_rate": round(m.get("dom_raw", 0), 4),
                 **_pl_meta(m), "min_odds": d["minodds"], "pref": d["pref"],
-                "feasible_A": feas,
+                "feasible_A": feas, "deep": bool(d.get("deep")),
                 "score": lg.get("score"), "actual": lg.get("actual"), "hhad": lg.get("hhad"),
                 "selected_A": lg["match_id"] == a_dbl, "hit": lg["any"],
             }
 
-        s_items = sorted((_s_item(s) for s in singles), key=lambda x: (-round(x["rate"], 4), -x["pref"], x["odds"]))
+        s_items = sorted((_s_item(s) for s in singles),
+                         key=lambda x: (x["deep"], -round(x["rate"], 4), -x["pref"], x["odds"]))
         s_top = list(s_items[:5])
         for mid in ({a_sel} | b_sel):
             if mid and all(x["match_id"] != mid for x in s_top):
@@ -1106,7 +1120,8 @@ async def value_analysis_parlay(
 
         d_items = sorted(
             (_d_item(d) for d in doubles),
-            key=lambda x: (0 if x["feasible_A"] else 1, -round(x["rate"], 4), -x["pref"], x["min_odds"]),
+            key=lambda x: (0 if x["feasible_A"] else 1, x["deep"],
+                           -round(x["rate"], 4), -x["pref"], x["min_odds"]),
         )
         d_top = list(d_items[:5])
         if a_dbl and all(x["match_id"] != a_dbl for x in d_top):

@@ -132,6 +132,7 @@ function PoolCard({ item, kind }: { item: VParlayPoolSingle | VParlayPoolDouble;
 
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="inline-block px-1.5 py-0.5 rounded bg-moss/10 text-moss">{item.rule}</span>
+        {item.deep && <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">深盘让球·备用</span>}
         <span className="text-ink">提取：{item.picks.map((p) => `${p.label}@${fmtOdds(p.odds)}`).join(" + ")}</span>
       </div>
       <div className="mt-1 text-ink">

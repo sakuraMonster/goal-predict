@@ -199,6 +199,7 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
   const a = item.analysis;
   const kickoff = item.kickoff ? item.kickoff.slice(11, 16) : "";
   const oneX2 = a?.markets?.["1x2"];
+  const noBenchmark = !!a && (!oneX2 || oneX2.value?.verdict === "无基准");
   const otherMarkets = a ? Object.entries(a.markets).filter(([k]) => k !== "1x2") : [];
 
   return (
@@ -233,7 +234,15 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
               规则：{prediction.label}
             </span>
           )}
-          {oddsMode === "open" && a && !prediction && (
+          {a && !prediction && noBenchmark && (
+            <span
+              title="数据源未覆盖该赛事（如部分杯赛），缺少锐利盘基准，无法估值"
+              className="text-xs px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap"
+            >
+              无锐利盘基准 · 无法估值
+            </span>
+          )}
+          {oddsMode === "open" && a && !prediction && !noBenchmark && (
             <span className="text-xs text-ink-muted whitespace-nowrap">无初盘预测</span>
           )}
           {prediction && labelStat && (
@@ -270,6 +279,13 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
                 <span className="text-ink-muted">（{prediction.picks.map((p) => p.label).join(" + ")}）</span>
               )}
             </div>
+          )}
+
+          {/* 数据源未覆盖提示 */}
+          {noBenchmark && (
+            <p className="text-xs rounded px-3 py-2 bg-amber-50 border border-amber-200 text-amber-800 leading-relaxed">
+              该场缺少锐利盘（Pinnacle/bet365）胜平负基准，无法做价值估值与规则提取；常见于数据源未覆盖的杯赛。
+            </p>
           )}
 
           {/* 视角二结论 */}

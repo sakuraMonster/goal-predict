@@ -38,6 +38,11 @@ def _beijing_today() -> str:
     return datetime.now(_BEIJING).strftime("%Y-%m-%d")
 
 
+def _league_label(m, lname) -> str | None:
+    """联赛展示名：优先联赛表名称；缺失时回退竞彩赛事名（如荷兰杯/意大利杯）。"""
+    return lname or (getattr(m, "venue", None) or None) or getattr(m, "league_name", None)
+
+
 async def _jczq_map(db: AsyncSession, match_ids: list[int], desc: bool = True) -> dict[int, JczqPlayOddsSnapshot]:
     """批量取每场竞彩快照：desc=True 取最新、False 取最早。"""
     if not match_ids:
@@ -147,7 +152,7 @@ async def _compute_range_items(db, start, end):
         items.append({
             "match_id": mid,
             "match_num": m.match_num,
-            "league": lname or getattr(m, "league_name", None),
+            "league": _league_label(m, lname),
             "home": hname or m.home_team_name,
             "away": aname or m.away_team_name,
             "kickoff": m.kickoff_time,
@@ -195,7 +200,7 @@ async def value_analysis(
         items.append({
             "match_id": mid,
             "match_num": m.match_num,
-            "league": lname or getattr(m, "league_name", None),
+            "league": _league_label(m, lname),
             "home": hname or m.home_team_name,
             "away": aname or m.away_team_name,
             "kickoff": m.kickoff_time.isoformat() if m.kickoff_time else None,
@@ -436,7 +441,7 @@ async def value_analysis_history(
         records.append({
             "matchday": matchday,
             "match_num": m.match_num,
-            "league": lname or getattr(m, "league_name", None),
+            "league": _league_label(m, lname),
             "home": hname or m.home_team_name,
             "away": aname or m.away_team_name,
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
@@ -705,7 +710,7 @@ async def prediction_label_matches(
         matches.append({
             "matchday": (m.kickoff_time - timedelta(hours=12)).date().isoformat(),
             "match_num": m.match_num,
-            "league": lname or None,
+            "league": _league_label(m, lname),
             "home": hname or None,
             "away": aname or None,
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
@@ -894,7 +899,7 @@ async def _pl_day_legs(db, start_ts, end_ts):
         else:
             hits = [None] * lg["n"]
             any_hit = None
-        league = lname or getattr(m, "league_name", None)
+        league = _league_label(m, lname)
         legs.append({
             "match_id": int(m.id), "match_num": m.match_num, "league": league,
             "home": hname or m.home_team_name, "away": aname or m.away_team_name,
@@ -1177,7 +1182,7 @@ async def _pl_legs_range(db, start_day, end_day):
         hits = [_pl_pick_hit({"market": k[0], "outcome": k[1]}, diff, ln) for k in lg["keys"]]
         if any(h is None for h in hits):
             continue
-        league = lname or getattr(m, "league_name", None)
+        league = _league_label(m, lname)
         legs.append({
             "d": md.isoformat(), "match_id": int(m.id), "match_num": m.match_num, "league": league,
             "home": hname or m.home_team_name, "away": aname or m.away_team_name,

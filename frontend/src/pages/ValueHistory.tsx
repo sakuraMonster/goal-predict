@@ -15,6 +15,8 @@ const fmtPct = (p: number | null | undefined, digits = 1) =>
   p == null ? "—" : `${(p * 100).toFixed(digits)}%`;
 const fmtPp = (pp: number | null | undefined) =>
   pp == null ? "—" : `${pp >= 0 ? "+" : ""}${(pp * 100).toFixed(1)}pp`;
+const rateColor = (p: number | null | undefined) =>
+  p == null ? "text-gray-400" : p >= 0.5 ? "text-emerald-600" : "text-red-500";
 
 function beijingToday(): string {
   const now = new Date();
@@ -112,7 +114,6 @@ function MatchHeader() {
 
 function DayCard({ day }: { day: ValueHistoryDay }) {
   const [open, setOpen] = useState(false);
-  const valueHitCount = day.value_n > 0;
   return (
     <div className="bg-white border border-border rounded-lg overflow-hidden">
       <button
@@ -122,19 +123,12 @@ function DayCard({ day }: { day: ValueHistoryDay }) {
         <div className="flex items-center gap-3 flex-wrap">
           <span className="text-sm font-semibold text-ink">{day.matchday}</span>
           <span className="text-xs text-ink-muted">总 {day.total} 场</span>
-          <span className="text-xs text-ink-muted">
-            有价值 {day.value_n} 场 · 中 {day.value_hit}
-          </span>
-          {valueHitCount && (
-            <span className={`text-xs font-semibold ${(day.value_rate ?? 0) >= 0.5 ? "text-emerald-600" : "text-red-500"}`}>
-              价值命中率 {fmtPct(day.value_rate)}
+          {day.pred_n > 0 ? (
+            <span className="text-xs font-semibold">
+              预测提取命中 <span className={rateColor(day.pred_rate)}>{day.pred_hit}/{day.pred_n}（{fmtPct(day.pred_rate)}）</span>
             </span>
-          )}
-          <span className="text-xs text-ink-muted">全方向命中率 {fmtPct(day.all_rate)}</span>
-          {day.pred_n > 0 && (
-            <span className={`text-xs font-semibold ${(day.pred_rate ?? 0) >= 0.5 ? "text-emerald-600" : "text-red-500"}`}>
-              预测提取 {day.pred_n}场·中{day.pred_hit}
-            </span>
+          ) : (
+            <span className="text-xs text-ink-muted">预测提取 —</span>
           )}
         </div>
         <span className="text-xs text-ink-muted shrink-0">{open ? "▴" : "▾"}</span>

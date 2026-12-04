@@ -15,19 +15,31 @@ import re
 
 import httpx
 
-PROMPT_VERSION = "v9"
+from app.predictor.models.value_analysis import actual_hhad
 
-SYSTEM_PROMPT = """你是「竞彩足球价值分析」的诊断助手。系统会在你的输出前自动附上「一、赛前信息」（表格与盘口数据，已由系统生成，数字准确）。你只需要按下面固定结构输出「二、按你的框架推」和「三、落点」，不要重复或改写赛前信息。
+PROMPT_VERSION = "v10"
+
+MODE_CN = {"had": "胜平负", "hhad": "让球胜平负", "mixed": "胜平负+让球"}
+_MODE_ALLOWED = {
+    "had": "胜 / 平 / 负",
+    "hhad": "让胜 / 让平 / 让负",
+    "mixed": "胜 / 平 / 负 / 让胜 / 让平 / 让负",
+}
+_MODE_EXAMPLE = {"had": "胜+平", "hhad": "让平+让负", "mixed": "平+让负"}
+
+_PROMPT_TEMPLATE = """你是「竞彩足球价值分析」的诊断助手。系统会在你的输出前自动附上「一、赛前信息」（表格与盘口数据，已由系统生成，数字准确），其中包含本场「预测提取」的规则与选项。你只需要按下面固定结构输出「二、按你的框架推」和「三、落点」，不要重复或改写赛前信息。
 
 【硬性口径（不得违背）】
-1. 竞彩让球为三项：让胜 / 让平 / 让负。
-   主让 1 球时：让胜 = 主队净胜 2 球及以上；让平 = 主队净胜 1 球；让负 = 平局或主队输球。
-   客让 1 球时方向相反（让胜 = 客队净胜 2+，让负 = 平局或主队赢球）。
-2. 「让负」不等于「直接负」，它包含平局；必要时做分解（如「让负 10 场 = 平局 6 场 + 主负 4 场」）。
-3. 「让胜+让平」= 主队赢球；「让平+让负」= 主队赢 1 球或不胜。两者相差的部分正是「主队净胜 2 球以上的大胜」。
+1. 本场诊断口径必须与「预测提取」一致（本场为：{mode_cn}）。
+   预测提取是胜平负 → 你只能从「胜 / 平 / 负」里选；
+   是让球胜平负 → 只能从「让胜 / 让平 / 让负」里选；
+   混合 → 六项都可选。禁止跨口径乱用。
+2. 「让负」不等于「直接负」，它包含平局；必要时做分解（如「让负 10 场 = 平局 6 场 + 主负 4 场」）。仅在让球口径下适用。
+3. 让球口径下：「让胜+让平」= 主队赢球；「让平+让负」= 主队赢 1 球或不胜。
 4. 先判断方向（谁更可能打出），再判断幅度（大胜 / 小胜 / 不胜）。
-5. 只能使用证据包中的数字与事实，缺什么就写「证据不足」，不得编造。
-6. 赛前口径：证据不含赛果，也不要假设赛果。
+5. 预测提取是规则给出的参考选项。你要基于证据独立判断：可以采纳，也可以否决并给出同口径的另一组选择，但不得无推理照抄。
+6. 只能使用证据包中的数字与事实，缺什么就写「证据不足」，不得编造。
+7. 赛前口径：证据不含赛果，也不要假设赛果。
 
 【写作要求】
 - 严格按下方标题与顺序，不增删小节、不改标题文字。
@@ -39,7 +51,7 @@ SYSTEM_PROMPT = """你是「竞彩足球价值分析」的诊断助手。系统�
 ## 二、按你的框架推
 
 1. 规则结构
-（2~4 句：样本量 n 与让球分布、让负的赛果分解、组合覆盖，以及这条规则的基线特征）
+（2~4 句：样本量 n 与胜平负/让球分布、让负或平局的赛果分解、组合覆盖，以及这条规则的基线特征）
 
 2. 本场逻辑
 - 方向：
@@ -55,11 +67,21 @@ SYSTEM_PROMPT = """你是「竞彩足球价值分析」的诊断助手。系统�
 ## 三、落点
 - 方向：（一句话：主队占优 / 均势 / 客队占优，并点明是「偏主队赢球」还是「偏主队不胜」）
 - 幅度：（只填一类：大胜为主 / 小胜为主 / 不胜为主）
-- 本场选：（只能填「让平+让负」或「让胜+让平」这一整组，禁止只写单个选项）
+- 本场选：（口径 {mode_cn}，从 {allowed} 中选 1~2 项，用 + 连接；须与预测提取同口径）
 判断依据一句话：（不超过 50 字）
 
-PICK:（必须单独一行，只输出 PICK:让平+让负 或 PICK:让胜+让平 两者之一）
+PICK:（必须单独一行，只输出 {allowed} 中 1~2 项，如 PICK:{example}，不得输出其他内容）
 """
+
+
+def build_system_prompt(mode: str = "hhad") -> str:
+    """按预测提取的盘口生成提示词：had=胜平负，hhad=让球，mixed=混合。"""
+    mode = mode if mode in MODE_CN else "mixed"
+    return _PROMPT_TEMPLATE.format(
+        mode_cn=MODE_CN[mode],
+        allowed=_MODE_ALLOWED[mode],
+        example=_MODE_EXAMPLE[mode],
+    )
 
 
 class LLMError(RuntimeError):
@@ -70,14 +92,44 @@ class LLMNotConfigured(LLMError):
     """未配置 API Key。"""
 
 
-_PICK_RE = re.compile(r"(让胜\s*[+＋]\s*让平|让平\s*[+＋]\s*让负)")
+_PICK_TOKENS = ("让胜", "让平", "让负", "胜", "平", "负")
+_PICK_ORDER = {t: i for i, t in enumerate(_PICK_TOKENS)}
+_HAD_TO = {"胜": "home", "平": "draw", "负": "away"}
+_HHAD_TO = {"让胜": "home", "让平": "draw", "让负": "away"}
+
+
+def _tokens_in(text: str) -> list[str]:
+    """按最长优先扫描出语义选项（避免把「让平」拆成「让+平」）。"""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        for t in _PICK_TOKENS:
+            if text.startswith(t, i):
+                out.append(t)
+                i += len(t)
+                break
+        else:
+            i += 1
+    return out
 
 
 def _norm_pick(raw: str | None) -> str | None:
-    m = _PICK_RE.search(raw or "")
-    if not m:
+    """把「胜+平」「让负 + 让平」「胜或平」等归一化为 1~2 项的标准组合。
+
+    只保留 1~2 项；超过 2 项视为无效（避免模型把说明文字也混进来）。
+    """
+    if not raw:
         return None
-    return re.sub(r"\s+", "", m.group(1).replace("＋", "+"))
+    text = raw.split("（")[0].split("(")[0]
+    toks = _tokens_in(text)
+    uniq: list[str] = []
+    for t in toks:
+        if t not in uniq:
+            uniq.append(t)
+    if not uniq or len(uniq) > 2:
+        return None
+    uniq.sort(key=lambda t: _PICK_ORDER[t])
+    return "+".join(uniq)
 
 
 def parse_pick(content: str) -> tuple[str, str | None]:
@@ -93,6 +145,29 @@ def parse_pick(content: str) -> tuple[str, str | None]:
         if m2:
             pick = _norm_pick(m2.group(1))
     return text.strip(), pick
+
+
+def pick_hit(pick: str | None, diff: int, hhad_line) -> bool | None:
+    """组合命中判定：任一选项命中即算中（与预测提取 any_hit 口径一致）。
+
+    胜/平/负按实际胜平负判定；让胜/让平/让负按实际让球结果判定。
+    无法判定（无让球线且组合只含让球项）时返回 None。
+    """
+    if not pick:
+        return None
+    had_actual = "home" if diff > 0 else ("draw" if diff == 0 else "away")
+    hhad_actual = actual_hhad(diff, hhad_line)
+    judged = False
+    for t in pick.split("+"):
+        if t in _HAD_TO:
+            judged = True
+            if had_actual == _HAD_TO[t]:
+                return True
+        elif t in _HHAD_TO and hhad_actual is not None:
+            judged = True
+            if hhad_actual == _HHAD_TO[t]:
+                return True
+    return False if judged else None
 
 
 def llm_config() -> dict:
@@ -153,6 +228,11 @@ def render_evidence(ev: dict) -> str:
         lines.append(f"【状态】{m['status']}（赛前口径，证据不含赛果）")
     lines.append("【口径】规则样本=以该比赛日为锚的窗口（不含本场及后续比赛）；"
                  "近期战绩=赛前全部赛事；交锋=本场之前；净胜球按本队视角。")
+
+    pred = ev.get("prediction") or {}
+    if pred.get("label"):
+        lines.append(f"【预测提取】规则={pred['label']}；口径={MODE_CN.get(pred.get('mode'), '')}；"
+                     f"选项={' + '.join(pred.get('picks') or [])}")
 
     r = ev.get("rule") or {}
     if r.get("n"):
@@ -265,6 +345,10 @@ def evidence_block(ev: dict) -> str:
         f"{'、'.join(inj.get('away') or []) or '无记录'} |",
         "",
     ]
+    pred = ev.get("prediction") or {}
+    if pred.get("label"):
+        lines.append(f"- 预测提取（{MODE_CN.get(pred.get('mode'), '')}）：规则 {pred['label']}；"
+                     f"选项 {' + '.join(pred.get('picks') or [])}")
     if mk.get("had_jczq"):
         o = mk["had_jczq"]
         extra = ""

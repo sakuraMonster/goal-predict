@@ -388,7 +388,7 @@ function AiDiagnosisPanel({ matchId, onDiagnosed }: { matchId: number; onDiagnos
       {open && (
         <div className="mt-2">
           <p className="text-[11px] text-ink-muted leading-relaxed mb-1.5">
-            口径：规则样本以该场比赛日为锚（近 90 天，样本不足补至 180 天，不含本场及后续比赛）；近期战绩为赛前全部赛事。
+            口径：规则样本以该场比赛日为锚（近 90 天，样本不足补至 180 天，不含本场及后续比赛）；预测提取口径跟随（胜平负 / 让球 / 混合）。
           </p>
           {(pick || hit != null) && (
             <div className="flex items-center gap-2 text-xs mb-1.5 flex-wrap">

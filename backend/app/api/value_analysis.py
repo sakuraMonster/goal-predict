@@ -16,7 +16,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.ai.diagnosis import PROMPT_VERSION as AI_PROMPT_VERSION, llm_config as ai_llm_config
+from app.ai.diagnosis import (
+    PROMPT_VERSION as AI_PROMPT_VERSION,
+    llm_config as ai_llm_config,
+    pick_hit,
+)
 from app.api.market_flow import _sm_ou_rows
 from app.db.database import get_db
 from app.db.models import (
@@ -494,11 +498,7 @@ async def value_analysis_history(
 
         hhad_result = actual_hhad(diff, hhad_line)
         ai_pick = ai_map.get(mid)
-        ai_hit = None
-        if ai_pick == "让胜+让平":
-            ai_hit = hhad_result in ("home", "draw")
-        elif ai_pick == "让平+让负":
-            ai_hit = hhad_result in ("draw", "away")
+        ai_hit = pick_hit(ai_pick, diff, hhad_line)
 
         records.append({
             "matchday": matchday,

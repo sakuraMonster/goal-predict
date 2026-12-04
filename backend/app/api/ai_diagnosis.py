@@ -22,13 +22,14 @@ from sqlalchemy.orm import aliased
 
 from app.ai.diagnosis import (
     PROMPT_VERSION,
-    SYSTEM_PROMPT,
     LLMError,
     LLMNotConfigured,
+    build_system_prompt,
     chat,
     evidence_block,
     llm_config,
     parse_pick,
+    pick_hit,
     render_evidence,
 )
 from app.api.value_analysis import _pl_f, _pl_legs_range, _pl_line_sq, _query_matches
@@ -283,6 +284,26 @@ async def _get_pool(db: AsyncSession, day: date_cls, window: int, cache: dict | 
     return legs
 
 
+def _prediction_info(pred: dict | None) -> dict | None:
+    """预测提取摘要：规则标签、盘口口径（had/hhad/mixed）、选项标签。"""
+    if not isinstance(pred, dict):
+        return None
+    picks = pred.get("picks") or []
+    markets = {p.get("market") for p in picks if p.get("market")}
+    if markets == {"had"}:
+        mode = "had"
+    elif markets == {"hhad"}:
+        mode = "hhad"
+    elif markets:
+        mode = "mixed"
+    else:
+        mode = "mixed"
+    labels = [p.get("label") for p in picks if p.get("label")]
+    if not labels:
+        return None
+    return {"label": pred.get("label"), "mode": mode, "picks": labels}
+
+
 async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | None = None) -> dict | None:
     row = await _load_match(db, match_id)
     if not row:
@@ -300,7 +321,10 @@ async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | Non
     line = jczq.hhad_line if jczq else None
 
     pred_open = (analysis or {}).get("prediction_open")
-    label = pred_open.get("label") if isinstance(pred_open, dict) else None
+    if not isinstance(pred_open, dict):
+        pred_open = (analysis or {}).get("prediction")
+    pred_info = _prediction_info(pred_open)
+    label = pred_info["label"] if pred_info else None
 
     pool = await _get_pool(db, day, _WINDOW_PRIMARY, pool_cache)
     rule = _rule_stats(pool, label, _WINDOW_PRIMARY)
@@ -373,6 +397,7 @@ async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | Non
             "status": m.status,
         },
         "rule": rule,
+        "prediction": pred_info,
         "market": _market_payload(analysis, jczq),
         "home_team": {
             "name": hname or m.home_team_name,
@@ -421,18 +446,8 @@ def _out(row: AiDiagnosis) -> dict:
     }
 
 
-def _hit_of(pick: str | None, hhad: str | None) -> bool | None:
-    if not pick or not hhad:
-        return None
-    if pick == "让胜+让平":
-        return hhad in ("home", "draw")
-    if pick == "让平+让负":
-        return hhad in ("draw", "away")
-    return None
-
-
 async def _settle_of(db: AsyncSession, match_id: int):
-    """返回 (score, hhad, line)，未结算返回 None。"""
+    """返回 (score, hhad, line, diff)，未结算返回 None。"""
     m = await db.get(Match, match_id)
     if not m or m.home_score is None or m.away_score is None:
         return None
@@ -440,10 +455,11 @@ async def _settle_of(db: AsyncSession, match_id: int):
         select(JczqPlayOddsSnapshot.hhad_line).where(JczqPlayOddsSnapshot.match_id == match_id)
         .order_by(JczqPlayOddsSnapshot.snapshot_time.desc()).limit(1)
     )).scalar()
+    diff = int(m.home_score) - int(m.away_score)
     if line is None:
-        return f"{m.home_score}-{m.away_score}", None, None
-    hhad = actual_hhad(int(m.home_score) - int(m.away_score), float(line))
-    return f"{m.home_score}-{m.away_score}", hhad, float(line)
+        return f"{m.home_score}-{m.away_score}", None, None, diff
+    hhad = actual_hhad(diff, float(line))
+    return f"{m.home_score}-{m.away_score}", hhad, float(line), diff
 
 
 async def generate_one(db: AsyncSession, match_id: int, force: bool = False, pool_cache: dict | None = None) -> dict:
@@ -458,7 +474,8 @@ async def generate_one(db: AsyncSession, match_id: int, force: bool = False, poo
     if ev is None:
         raise HTTPException(status_code=404, detail="比赛不存在")
     text = render_evidence(ev)
-    body_raw = await chat(SYSTEM_PROMPT, text)
+    mode = ((ev.get("prediction") or {}).get("mode")) or "mixed"
+    body_raw = await chat(build_system_prompt(mode), text)
     body, pick = parse_pick(body_raw)
     content = evidence_block(ev) + "\n\n" + body
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -565,8 +582,7 @@ async def ai_stats(days: int = Query(90, ge=1, le=365), db: AsyncSession = Depen
         if hs is None or aw is None or ln is None:
             pending += 1
             continue
-        hhad = actual_hhad(int(hs) - int(aw), ln)
-        ok = _hit_of(row.pick, hhad)
+        ok = pick_hit(row.pick, int(hs) - int(aw), ln)
         if ok is None:
             pending += 1
             continue
@@ -642,9 +658,9 @@ async def ai_get(match_id: int, db: AsyncSession = Depends(get_db)):
     out = _out(row)
     settle = await _settle_of(db, match_id)
     if settle:
-        score, hhad, line = settle
+        score, hhad, line, diff = settle
         out.update({"score": score, "hhad": hhad, "line": line,
-                    "hit": _hit_of(row.pick, hhad)})
+                    "hit": pick_hit(row.pick, diff, line)})
     return out
 
 
@@ -658,7 +674,7 @@ async def ai_generate(match_id: int, force: bool = Query(False), db: AsyncSessio
         raise HTTPException(status_code=502, detail=str(e))
     settle = await _settle_of(db, match_id)
     if settle:
-        score, hhad, line = settle
+        score, hhad, line, diff = settle
         res.update({"score": score, "hhad": hhad, "line": line,
-                    "hit": _hit_of(res.get("pick"), hhad)})
+                    "hit": pick_hit(res.get("pick"), diff, line)})
     return res

@@ -1072,6 +1072,66 @@ export interface ValueAnalysisResponse {
 export const getValueAnalysis = (params?: { date?: string }) =>
   api.get("/value-analysis", { params }).then((r) => r.data as ValueAnalysisResponse);
 
+export const getValueAnalysisMatch = (matchId: number) =>
+  api.get(`/value-analysis/match/${matchId}`).then((r) => r.data as ValueAnalysisItem);
+
+// ===== AI 诊断 =====
+export interface AiDiagnosisResponse {
+  status: "ok" | "empty";
+  match_id: number;
+  model?: string;
+  prompt_version?: string;
+  content?: string;
+  pick?: string | null;
+  hit?: boolean | null;
+  score?: string | null;
+  hhad?: string | null;
+  line?: number | null;
+  updated_at?: string | null;
+}
+export const getAiDiagnosis = (matchId: number) =>
+  api.get(`/ai-diagnosis/${matchId}`).then((r) => r.data as AiDiagnosisResponse);
+export const generateAiDiagnosis = (matchId: number, force = false) =>
+  api
+    .post(`/ai-diagnosis/${matchId}`, null, { params: { force }, timeout: 180000 })
+    .then((r) => r.data as AiDiagnosisResponse);
+export const getAiDiagnosisEvidence = (matchId: number) =>
+  api.get(`/ai-diagnosis/evidence/${matchId}`).then((r) => r.data as Record<string, unknown>);
+
+export interface AiDiagnosisDayResponse {
+  date: string;
+  model: string;
+  items: { match_id: number; pick?: string | null; updated_at: string | null }[];
+}
+export const getAiDiagnosisDay = (params?: { date?: string }) =>
+  api.get("/ai-diagnosis/day", { params }).then((r) => r.data as AiDiagnosisDayResponse);
+
+export interface AiDiagnosisStats {
+  days: number;
+  n: number;
+  hit: number;
+  pending: number;
+  rate: number | null;
+  by_pick: { pick: string; n: number; hit: number; rate: number | null }[];
+  daily: { date: string; n: number; hit: number }[];
+}
+export const getAiDiagnosisStats = (params?: { days?: number }) =>
+  api.get("/ai-diagnosis/stats", { params }).then((r) => r.data as AiDiagnosisStats);
+
+export interface AiBatchStatus {
+  running: boolean;
+  date: string | null;
+  total: number;
+  done: number;
+  failed: number;
+  last_error: string | null;
+}
+export const generateAiDiagnosisBatch = (params: { date?: string; force?: boolean }) =>
+  api.post("/ai-diagnosis/batch", null, { params, timeout: 60000 }).then(
+    (r) => r.data as { queued: number; running: boolean; date?: string },
+  );
+export const getAiDiagnosisStatus = () => api.get("/ai-diagnosis/status").then((r) => r.data as AiBatchStatus);
+
 export interface ComputeValueAnalysisResponse {
   status: string;
   range: [string, string];
@@ -1100,6 +1160,8 @@ export interface ValueHistoryMatch {
   prediction: ValuePrediction | null;
   picks: string | null;
   prediction_hit: boolean | null;
+  ai_pick: string | null;
+  ai_hit: boolean | null;
   ou_cheap: string | null;
   ou_hit: boolean | null;
 }
@@ -1115,6 +1177,9 @@ export interface ValueHistoryDay {
   pred_n: number;
   pred_hit: number;
   pred_rate: number | null;
+  ai_n: number;
+  ai_hit: number;
+  ai_rate: number | null;
   matches: ValueHistoryMatch[];
 }
 export interface ValueHistoryResponse {
@@ -1132,6 +1197,9 @@ export interface ValueHistoryResponse {
     pred_n: number;
     pred_hit: number;
     pred_rate: number | null;
+    ai_n: number;
+    ai_hit: number;
+    ai_rate: number | null;
     ou_n: number;
     ou_hit: number;
     ou_rate: number | null;
@@ -1166,6 +1234,7 @@ export const getPredictionLabelStats = (params?: { days?: number; mode?: "close"
   api.get("/value-analysis/prediction-label-stats", { params }).then((r) => r.data as PredictionLabelStatsResponse);
 
 export interface PredictionLabelMatch {
+  match_id: number;
   matchday: string;
   match_num: string | null;
   league: string | null;

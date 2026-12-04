@@ -13,8 +13,6 @@ const VERDICT_BADGE: Record<string, string> = {
 
 const fmtPct = (p: number | null | undefined, digits = 1) =>
   p == null ? "—" : `${(p * 100).toFixed(digits)}%`;
-const fmtPp = (pp: number | null | undefined) =>
-  pp == null ? "—" : `${pp >= 0 ? "+" : ""}${(pp * 100).toFixed(1)}pp`;
 const rateColor = (p: number | null | undefined) =>
   p == null ? "text-gray-400" : p >= 0.5 ? "text-emerald-600" : "text-red-500";
 
@@ -35,7 +33,7 @@ function HitMark({ hit }: { hit: boolean | null }) {
 }
 
 const ROW_GRID =
-  "grid grid-cols-[56px_56px_minmax(120px,1fr)_40px_52px_76px_164px_92px_48px_132px_44px] items-center gap-2";
+  "grid grid-cols-[56px_56px_minmax(120px,1fr)_40px_52px_76px_164px_92px_48px_92px_48px_132px_44px] items-center gap-2";
 
 function MatchRow({ m }: { m: ValueHistoryMatch }) {
   const ruleLabel = m.prediction?.label ?? null;
@@ -85,6 +83,16 @@ function MatchRow({ m }: { m: ValueHistoryMatch }) {
       </span>
       <span className="text-right"><HitMark hit={m.prediction_hit} /></span>
       <span className="text-right whitespace-nowrap">
+        {m.ai_pick ? (
+          <span className={`font-semibold ${m.ai_hit === true ? "text-emerald-600" : m.ai_hit === false ? "text-red-500" : "text-violet-600"}`}>
+            {m.ai_pick}
+          </span>
+        ) : (
+          <span className="text-gray-400">—</span>
+        )}
+      </span>
+      <span className="text-right"><HitMark hit={m.ai_hit} /></span>
+      <span className="text-right whitespace-nowrap">
         <span className="text-ink font-semibold">{m.score ?? "—"}</span>
         <span className="text-ink-muted"> {sideZh(m.actual)}</span>
         {m.hhad && <span className="text-ink-muted"> / {HHAD_ZH[m.hhad]}</span>}
@@ -106,6 +114,8 @@ function MatchHeader() {
       <span className="text-right">规则</span>
       <span className="text-right">提取结果</span>
       <span className="text-right">命中</span>
+      <span className="text-right">AI 提取</span>
+      <span className="text-right">AI 命中</span>
       <span className="text-right">实际赛果</span>
       <span className="text-right">方向</span>
     </div>
@@ -130,6 +140,13 @@ function DayCard({ day }: { day: ValueHistoryDay }) {
           ) : (
             <span className="text-xs text-ink-muted">预测提取 —</span>
           )}
+          {day.ai_n > 0 ? (
+            <span className="text-xs font-semibold">
+              AI 诊断命中 <span className={rateColor(day.ai_rate)}>{day.ai_hit}/{day.ai_n}（{fmtPct(day.ai_rate)}）</span>
+            </span>
+          ) : (
+            <span className="text-xs text-ink-muted">AI 诊断 —</span>
+          )}
         </div>
         <span className="text-xs text-ink-muted shrink-0">{open ? "▴" : "▾"}</span>
       </button>
@@ -138,7 +155,7 @@ function DayCard({ day }: { day: ValueHistoryDay }) {
           {day.matches.length === 0 ? (
             <p className="text-xs text-ink-muted py-2">该日无比赛。</p>
           ) : (
-            <div className="min-w-[960px]">
+            <div className="min-w-[1120px]">
               <MatchHeader />
               {day.matches.map((m, i) => <MatchRow key={`${m.match_num}-${i}`} m={m} />)}
             </div>
@@ -202,7 +219,6 @@ export default function ValueHistory() {
   };
 
   const s = data?.summary;
-  const bias = s && s.value_rate != null && s.value_avg_fp != null ? s.value_rate - s.value_avg_fp : null;
 
   return (
     <div>
@@ -269,31 +285,16 @@ export default function ValueHistory() {
       {error && <p className="text-sm text-red-600">{error}</p>}
 
       {s && (
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5">
-          <div className="bg-white border border-border rounded-lg px-4 py-3">
-            <div className="text-xs text-ink-muted">有价值信号命中率</div>
-            <div className="text-xl font-bold text-emerald-600 mt-1">{fmtPct(s.value_rate)}</div>
-            <div className="text-xs text-ink-muted mt-0.5">{s.value_n} 个信号 · 中 {s.value_hit}</div>
-          </div>
-          <div className="bg-white border border-border rounded-lg px-4 py-3">
-            <div className="text-xs text-ink-muted">有价值平均真实概率</div>
-            <div className="text-xl font-bold text-ink mt-1">{fmtPct(s.value_avg_fp)}</div>
-            <div className="text-xs text-ink-muted mt-0.5">校准偏差 {fmtPp(bias)}</div>
-          </div>
-          <div className="bg-white border border-border rounded-lg px-4 py-3">
-            <div className="text-xs text-ink-muted">全方向命中率</div>
-            <div className="text-xl font-bold text-ink mt-1">{fmtPct(s.all_rate)}</div>
-            <div className="text-xs text-ink-muted mt-0.5">{s.total} 场有基准 · 中 {s.all_hit}</div>
-          </div>
-          <div className="bg-white border border-border rounded-lg px-4 py-3">
-            <div className="text-xs text-ink-muted">大小球错价方向命中率</div>
-            <div className={`text-xl font-bold mt-1 ${(s.ou_rate ?? 0) < 0.5 ? "text-red-500" : "text-emerald-600"}`}>{fmtPct(s.ou_rate)}</div>
-            <div className="text-xs text-ink-muted mt-0.5">{s.ou_n} 个错价信号（仅方向参考）</div>
-          </div>
+        <div className="grid grid-cols-2 md:grid-cols-2 gap-3 mb-5">
           <div className="bg-white border border-border rounded-lg px-4 py-3">
             <div className="text-xs text-ink-muted">预测提取命中率</div>
             <div className={`text-xl font-bold mt-1 ${(s.pred_rate ?? 0) < 0.5 ? "text-red-500" : "text-emerald-600"}`}>{fmtPct(s.pred_rate)}</div>
             <div className="text-xs text-ink-muted mt-0.5">{s.pred_n} 个预测 · 中 {s.pred_hit}</div>
+          </div>
+          <div className="bg-white border border-border rounded-lg px-4 py-3">
+            <div className="text-xs text-ink-muted">AI 诊断命中率</div>
+            <div className={`text-xl font-bold mt-1 ${(s.ai_rate ?? 0) < 0.5 ? "text-red-500" : "text-emerald-600"}`}>{fmtPct(s.ai_rate)}</div>
+            <div className="text-xs text-ink-muted mt-0.5">{s.ai_n} 场已诊断 · 中 {s.ai_hit}</div>
           </div>
         </div>
       )}

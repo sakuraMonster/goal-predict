@@ -16,9 +16,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.ai.diagnosis import PROMPT_VERSION as AI_PROMPT_VERSION, llm_config as ai_llm_config
 from app.api.market_flow import _sm_ou_rows
 from app.db.database import get_db
-from app.db.models import JczqPlayOddsSnapshot, League, Match, OddsSnapshot, Team, ValueAnalysisSnapshot
+from app.db.models import (
+    AiDiagnosis,
+    JczqPlayOddsSnapshot,
+    League,
+    Match,
+    OddsSnapshot,
+    Team,
+    ValueAnalysisSnapshot,
+)
 from app.predictor.models.ou_market import ou_market_from_rows
 from app.predictor.models.value_analysis import (
     PREDICTION_LABEL_ORDER,
@@ -221,6 +230,39 @@ async def value_analysis(
     }
 
 
+@router.get("/match/{match_id}")
+async def value_analysis_match(match_id: int, db: AsyncSession = Depends(get_db)):
+    """单场价值分析明细：与当日列表同一结构，供规则明细弹窗按需加载历史场次。"""
+    HomeTeam = aliased(Team, name="home_team")
+    AwayTeam = aliased(Team, name="away_team")
+    res = await db.execute(
+        select(Match, HomeTeam.name_zh, AwayTeam.name_zh, League.name_zh)
+        .outerjoin(HomeTeam, HomeTeam.id == Match.home_team_id)
+        .outerjoin(AwayTeam, AwayTeam.id == Match.away_team_id)
+        .outerjoin(League, League.id == Match.league_id)
+        .where(Match.id == match_id)
+    )
+    row = res.first()
+    if not row:
+        return {"error": "比赛不存在"}
+    m, hname, aname, lname = row
+    snap = (await db.execute(
+        select(ValueAnalysisSnapshot).where(ValueAnalysisSnapshot.match_id == match_id)
+    )).scalar_one_or_none()
+    analysis = snap.analysis_json if snap else None
+    return {
+        "match_id": int(m.id),
+        "match_num": m.match_num,
+        "league": _league_label(m, lname),
+        "home": hname or m.home_team_name,
+        "away": aname or m.away_team_name,
+        "kickoff": m.kickoff_time.isoformat() if m.kickoff_time else None,
+        "status": m.status,
+        "analysis": analysis,
+        "computed": analysis is not None,
+    }
+
+
 @router.post("/compute")
 async def compute_value_analysis(
     date: str | None = Query(None, description="指定比赛日 YYYY-MM-DD（优先于 days）"),
@@ -394,6 +436,18 @@ async def value_analysis_history(
     # 读最新竞彩快照的让球线（仅用于预测命中判定，让球线历史稳定）
     jczq_map: dict[int, JczqPlayOddsSnapshot] = await _jczq_map(db, mids, desc=True)
 
+    # AI 诊断（当前模型 + 当前提示词版本）提取的组合
+    ai_map: dict[int, str | None] = {}
+    if mids:
+        ai_rows = (await db.execute(
+            select(AiDiagnosis.match_id, AiDiagnosis.pick).where(
+                AiDiagnosis.match_id.in_(mids),
+                AiDiagnosis.model == ai_llm_config()["model"],
+                AiDiagnosis.prompt_version == AI_PROMPT_VERSION,
+            )
+        )).all()
+        ai_map = {int(mid): pick for mid, pick in ai_rows}
+
     records = []
     for m, hname, aname, lname in mrows:
         mid = int(m.id)
@@ -438,6 +492,14 @@ async def value_analysis_history(
 
         matchday = (m.kickoff_time - timedelta(hours=12)).date().isoformat()
 
+        hhad_result = actual_hhad(diff, hhad_line)
+        ai_pick = ai_map.get(mid)
+        ai_hit = None
+        if ai_pick == "让胜+让平":
+            ai_hit = hhad_result in ("home", "draw")
+        elif ai_pick == "让平+让负":
+            ai_hit = hhad_result in ("draw", "away")
+
         records.append({
             "matchday": matchday,
             "match_num": m.match_num,
@@ -447,7 +509,7 @@ async def value_analysis_history(
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
             "score": f"{hs}-{aw}",
             "actual": actual,
-            "hhad": actual_hhad(diff, hhad_line),
+            "hhad": hhad_result,
             "hhad_line": hhad_line,
             "verdict": verdict,
             "best_side": best_side,
@@ -457,6 +519,8 @@ async def value_analysis_history(
             "prediction": prediction,
             "picks": " + ".join(p.get("label", "") for p in (prediction.get("picks") or [])) if prediction else None,
             "prediction_hit": prediction_hit,
+            "ai_pick": ai_pick,
+            "ai_hit": ai_hit,
             "ou_cheap": ou_cheap,
             "ou_hit": ou_hit,
         })
@@ -474,6 +538,8 @@ async def value_analysis_history(
             "value_fp_sum": 0.0,
             "pred_n": 0,
             "pred_hit": 0,
+            "ai_n": 0,
+            "ai_hit": 0,
         })
         d["matches"].append(r)
         if r["best_side"] is not None:
@@ -490,6 +556,10 @@ async def value_analysis_history(
             d["pred_n"] += 1
             if r["prediction_hit"]:
                 d["pred_hit"] += 1
+        if r["ai_hit"] is not None:
+            d["ai_n"] += 1
+            if r["ai_hit"]:
+                d["ai_hit"] += 1
 
     daily = []
     for matchday in sorted(daily_map, reverse=True):
@@ -506,6 +576,9 @@ async def value_analysis_history(
             "pred_n": d["pred_n"],
             "pred_hit": d["pred_hit"],
             "pred_rate": _rate(d["pred_hit"], d["pred_n"]),
+            "ai_n": d["ai_n"],
+            "ai_hit": d["ai_hit"],
+            "ai_rate": _rate(d["ai_hit"], d["ai_n"]),
             "matches": d["matches"],
         })
 
@@ -518,6 +591,8 @@ async def value_analysis_history(
     value_fp_sum = sum(d["value_fp_sum"] for d in dm_vals)
     pred_n = sum(d["pred_n"] for d in dm_vals)
     pred_hit = sum(d["pred_hit"] for d in dm_vals)
+    ai_n = sum(d["ai_n"] for d in dm_vals)
+    ai_hit = sum(d["ai_hit"] for d in dm_vals)
     ou_n = sum(1 for r in records if r["ou_cheap"])
     ou_hit = sum(1 for r in records if r["ou_cheap"] and r["ou_hit"])
 
@@ -536,6 +611,9 @@ async def value_analysis_history(
             "pred_n": pred_n,
             "pred_hit": pred_hit,
             "pred_rate": _rate(pred_hit, pred_n),
+            "ai_n": ai_n,
+            "ai_hit": ai_hit,
+            "ai_rate": _rate(ai_hit, ai_n),
             "ou_n": ou_n,
             "ou_hit": ou_hit,
             "ou_rate": _rate(ou_hit, ou_n),
@@ -708,6 +786,7 @@ async def prediction_label_matches(
         if prediction_hit:
             hit += 1
         matches.append({
+            "match_id": mid,
             "matchday": (m.kickoff_time - timedelta(hours=12)).date().isoformat(),
             "match_num": m.match_num,
             "league": _league_label(m, lname),

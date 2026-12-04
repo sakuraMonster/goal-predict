@@ -87,7 +87,7 @@ async def log_requests(request: Request, call_next):
 async def health():
     return {"status": "ok", "version": "0.1.0"}
 
-from app.api import matches, predictions, reports, admin, mappings, teams, market_flow, value_analysis
+from app.api import matches, predictions, reports, admin, mappings, teams, market_flow, value_analysis, ai_diagnosis
 
 app.include_router(matches.router)
 app.include_router(predictions.router)
@@ -97,6 +97,7 @@ app.include_router(mappings.router)
 app.include_router(teams.router)
 app.include_router(market_flow.router)
 app.include_router(value_analysis.router)
+app.include_router(ai_diagnosis.router)
 
 
 @app.on_event("startup")

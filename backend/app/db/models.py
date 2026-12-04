@@ -399,3 +399,22 @@ class ParlayFinalConfirm(Base):
     stake = Column(Integer, comment="终稿注数（进球3选复式计3注/腿）")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AiDiagnosis(Base):
+    """AI 诊断缓存：每场 × 模型 × 提示词版本 一条，避免重复计费。
+
+    content 为 LLM 按固定框架输出的 Markdown；evidence_hash 用于识别证据是否已变化。
+    """
+    __tablename__ = "ai_diagnoses"
+    __table_args__ = (UniqueConstraint("match_id", "model", "prompt_version", name="uq_ai_diag_match_model_pv"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    match_id = Column(Integer, ForeignKey("matches.id"), nullable=False, index=True)
+    model = Column(String(100), nullable=False)
+    prompt_version = Column(String(20), nullable=False, default="v1")
+    content = Column(Text, nullable=False)
+    evidence_hash = Column(String(64))
+    pick = Column(String(32), comment="AI 提取的组合：让胜+让平 / 让平+让负")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

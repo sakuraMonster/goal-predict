@@ -47,6 +47,13 @@ services:
       SPORTMONKS_API_KEY: ${SPORTMONKS_API_KEY:?请在 .env 中设置 SPORTMONKS_API_KEY}
       SPORTMONKS_BASE_URL: https://api.sportmonks.com/v3
       CORS_ORIGINS: ${CORS_ORIGINS:-}
+      # AI 诊断（OpenAI 兼容接口，默认 DeepSeek）
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2500}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-90}
     depends_on:
       db:
         condition: service_healthy

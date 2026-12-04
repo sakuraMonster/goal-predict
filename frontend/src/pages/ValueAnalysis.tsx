@@ -1,6 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getValueAnalysis,
+  getValueAnalysisMatch,
+  getAiDiagnosis,
+  getAiDiagnosisEvidence,
+  generateAiDiagnosis,
+  getAiDiagnosisDay,
+  getAiDiagnosisStats,
+  AiDiagnosisStats,
+  generateAiDiagnosisBatch,
+  getAiDiagnosisStatus,
+  AiBatchStatus,
   computeValueAnalysis,
   getPredictionLabelStats,
   getPredictionLabelMatches,
@@ -13,6 +23,7 @@ import {
   PredictionLabelStatsResponse,
   PredictionLabelStat,
   PredictionLabelMatchesResponse,
+  PredictionLabelMatch,
 } from "../api/client";
 import ValueHistory from "./ValueHistory";
 import ValueParlay from "./ValueParlay";
@@ -194,13 +205,420 @@ function RiskFlags({ flags }: { flags: ValueRiskFlag[] }) {
   );
 }
 
-function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { item: ValueAnalysisItem; labelStat?: PredictionLabelStat | null; prediction?: ValuePrediction | null; oddsMode: "close" | "open"; onSelectLabel: (label: string) => void }) {
+// 轻量 Markdown 渲染（仅支持标题/列表/加粗，避免引入额外依赖）
+function renderInline(text: string, key: number) {
+  return (
+    <span key={key}>
+      {text.split(/(\*\*[^*]+\*\*)/g).map((p, i) =>
+        p.startsWith("**") && p.endsWith("**") ? (
+          <strong key={i} className="font-semibold text-ink">{p.slice(2, -2)}</strong>
+        ) : (
+          <span key={i}>{p}</span>
+        ),
+      )}
+    </span>
+  );
+}
+
+function MarkdownLite({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/);
+  const blocks: any[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i];
+    const t = raw.trim();
+    if (t.startsWith("|")) {
+      const tbl: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        tbl.push(lines[i].trim());
+        i++;
+      }
+      const rows = tbl
+        .map((r) => r.replace(/^\||\|$/g, "").split("|").map((c) => c.trim()))
+        .filter((cells) => !cells.every((c) => /^:?-{2,}:?$/.test(c) || c === ""));
+      if (rows.length) {
+        const [head, ...body] = rows;
+        blocks.push(
+          <div key={`t${i}`} className="overflow-x-auto my-1.5">
+            <table className="w-full text-[11px] border-collapse">
+              <thead>
+                <tr className="border-b border-border">
+                  {head.map((c, j) => (
+                    <th key={j} className="text-left font-medium py-1 pr-2 text-ink-muted whitespace-nowrap">{c}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {body.map((r, ri) => (
+                  <tr key={ri} className="border-b border-border/60 last:border-0">
+                    {r.map((c, ci) => (
+                      <td key={ci} className={`py-1 pr-2 align-top ${ci === 0 ? "text-ink-muted whitespace-nowrap" : "text-ink"}`}>
+                        {renderInline(c, ci)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>,
+        );
+      }
+      continue;
+    }
+    if (!t) {
+      blocks.push(<div key={i} className="h-1.5" />);
+    } else if (t.startsWith("### ")) {
+      blocks.push(<div key={i} className="font-semibold text-ink text-[13px] mt-2">{renderInline(t.slice(4), i)}</div>);
+    } else if (t.startsWith("## ")) {
+      blocks.push(<div key={i} className="font-semibold text-ink text-[13px] mt-2">{renderInline(t.slice(3), i)}</div>);
+    } else if (t.startsWith("# ")) {
+      blocks.push(<div key={i} className="font-bold text-ink mt-2">{renderInline(t.slice(2), i)}</div>);
+    } else if (/^[-*]\s+/.test(t)) {
+      blocks.push(<div key={i} className="pl-3 text-ink-muted">• {renderInline(t.replace(/^[-*]\s+/, ""), i)}</div>);
+    } else if (/^\d+\.\s+/.test(t)) {
+      blocks.push(<div key={i} className="pl-3 text-ink-muted">{renderInline(t, i)}</div>);
+    } else {
+      blocks.push(<p key={i} className="text-ink-muted">{renderInline(t, i)}</p>);
+    }
+    i++;
+  }
+  return <div className="text-xs leading-relaxed space-y-1">{blocks}</div>;
+}
+
+// AI 诊断面板：按需读取缓存 / 生成，prompt 由后端固定（规则结构→本场逻辑→市场行为→落点→反证）
+function AiDiagnosisPanel({ matchId, onDiagnosed }: { matchId: number; onDiagnosed?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [content, setContent] = useState<string | null>(null);
+  const [meta, setMeta] = useState<{ model?: string; updated_at?: string | null } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [showEvidence, setShowEvidence] = useState(false);
+  const [evidence, setEvidence] = useState<string | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [pick, setPick] = useState<string | null>(null);
+  const [hit, setHit] = useState<boolean | null>(null);
+  const { toast } = useToast();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const d = await getAiDiagnosis(matchId);
+      if (d.status === "ok" && d.content) {
+        setContent(d.content);
+        setMeta({ model: d.model, updated_at: d.updated_at });
+        setPick(d.pick ?? null);
+        setHit(d.hit ?? null);
+      } else {
+        setContent(null);
+        setPick(null);
+        setHit(null);
+      }
+    } catch (e: any) {
+      setError(e?.response?.data?.detail ?? "读取失败");
+    } finally {
+      setLoading(false);
+      setLoaded(true);
+    }
+  }, [matchId]);
+
+  const gen = useCallback(async (force: boolean) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const d = await generateAiDiagnosis(matchId, force);
+      setContent(d.content ?? null);
+      setMeta({ model: d.model, updated_at: d.updated_at });
+      setPick(d.pick ?? null);
+      setHit(d.hit ?? null);
+      toast("AI 诊断已生成", "success");
+      onDiagnosed?.();
+    } catch (e: any) {
+      setError(e?.response?.data?.detail ?? "生成失败");
+    } finally {
+      setLoading(false);
+      setLoaded(true);
+    }
+  }, [matchId, toast, onDiagnosed]);
+
+  const loadEvidence = useCallback(async (force = false) => {
+    if (showEvidence && !force) {
+      setShowEvidence(false);
+      return;
+    }
+    setShowEvidence(true);
+    if (evidence && !force) return;
+    setEvidenceLoading(true);
+    try {
+      const d = await getAiDiagnosisEvidence(matchId);
+      const text = (d as any)?.evidence_text;
+      setEvidence(typeof text === "string" ? text : JSON.stringify(d, null, 2));
+    } catch {
+      setEvidence("证据包加载失败");
+    } finally {
+      setEvidenceLoading(false);
+    }
+  }, [matchId, showEvidence, evidence]);
+
+  return (
+    <div className="border-t border-border pt-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <button
+          onClick={() => {
+            const next = !open;
+            setOpen(next);
+            if (next && !loaded) load();
+          }}
+          className="text-xs font-semibold text-moss hover:underline"
+        >
+          AI 诊断 {open ? "▴" : "▾"}
+        </button>
+        {meta?.model && <span className="text-[11px] text-ink-muted">{meta.model}</span>}
+        {open && (
+          <button
+            onClick={() => gen(!!content)}
+            disabled={loading}
+            className="ml-auto text-[11px] px-2 py-0.5 rounded border border-moss/30 text-moss disabled:opacity-50 hover:bg-moss/5"
+          >
+            {loading ? "生成中…" : content ? "重新生成" : "生成诊断"}
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="mt-2">
+          <p className="text-[11px] text-ink-muted leading-relaxed mb-1.5">
+            口径：规则样本以该场比赛日为锚（近 90 天，样本不足补至 180 天，不含本场及后续比赛）；近期战绩为赛前全部赛事。
+          </p>
+          {(pick || hit != null) && (
+            <div className="flex items-center gap-2 text-xs mb-1.5 flex-wrap">
+              <span className="text-ink-muted">AI 提取</span>
+              <span className="font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 border border-indigo-200">
+                {pick ?? "—"}
+              </span>
+              {hit === true && <span className="text-emerald-600 font-semibold">命中</span>}
+              {hit === false && <span className="text-red-500 font-semibold">未中</span>}
+              {hit == null && <span className="text-ink-muted">未结算</span>}
+            </div>
+          )}
+          <div className="flex items-center gap-3 mb-1.5">
+            <button onClick={() => loadEvidence(false)} className="text-[11px] text-ink-muted hover:text-moss hover:underline">
+              {showEvidence ? "收起原始证据包 ▴" : "查看原始证据包 ▾"}
+            </button>
+            {showEvidence && (
+              <button onClick={() => loadEvidence(true)} className="text-[11px] text-ink-muted hover:text-moss hover:underline">
+                刷新
+              </button>
+            )}
+          </div>
+          {showEvidence && (
+            <pre className="mb-2 text-[11px] leading-relaxed whitespace-pre-wrap bg-slate-50 border border-border rounded px-2 py-1.5 max-h-72 overflow-y-auto text-ink-muted">
+              {evidenceLoading ? "加载中…" : evidence}
+            </pre>
+          )}
+          {loading && !content && (
+            <p className="text-xs text-ink-muted">AI 正在按「规则基线 → 方向校准 → 幅度校准 → 市场校验 → 组合选择 → 情景推演 → 结论 → 反证」逐步推理…</p>
+          )}
+          {error && <p className="text-xs text-red-600">{error}</p>}
+          {content && (
+            <div className="bg-parchment-dark rounded px-3 py-2">
+              <MarkdownLite text={content} />
+            </div>
+          )}
+          {!loading && !content && !error && loaded && (
+            <p className="text-xs text-ink-muted">尚未生成。点击右上角「生成诊断」。</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 单场价值分析明细（左侧卡片展开区与右侧规则明细弹窗共用）
+function MatchDetail({ item, prediction, oddsMode, onDiagnosed }: { item: ValueAnalysisItem; prediction: ValuePrediction | null; oddsMode: "close" | "open"; onDiagnosed?: () => void }) {
+  const a = item.analysis;
+  if (!a) {
+    return <p className="text-xs text-ink-muted">该场尚无价值分析结果。</p>;
+  }
+  const oneX2 = a.markets?.["1x2"];
+  const noBenchmark = !oneX2 || oneX2.value?.verdict === "无基准";
+  const otherMarkets = Object.entries(a.markets ?? {}).filter(([k]) => k !== "1x2");
+  return (
+    <div className="space-y-3">
+      {/* 预测信息提取 */}
+      {prediction && (
+        <div className="text-xs rounded px-3 py-2 bg-moss/5 border border-moss/20 flex items-center gap-2 flex-wrap">
+          <span className="font-semibold text-ink">预测提取</span>
+          <span className="font-semibold text-moss">{prediction.label}</span>
+          {prediction.picks.length > 0 && (
+            <span className="text-ink-muted">（{prediction.picks.map((p) => p.label).join(" + ")}）</span>
+          )}
+        </div>
+      )}
+
+      {/* 数据源未覆盖提示 */}
+      {noBenchmark && (
+        <p className="text-xs rounded px-3 py-2 bg-amber-50 border border-amber-200 text-amber-800 leading-relaxed">
+          该场缺少锐利盘（Pinnacle/bet365）胜平负基准，无法做价值估值与规则提取；常见于数据源未覆盖的杯赛。
+        </p>
+      )}
+
+      {/* 视角二结论 */}
+      <p className="text-xs bg-parchment-dark rounded px-3 py-2 text-ink leading-relaxed">
+        <span className="font-semibold">视角二：</span>
+        {viewpoint2(item)}
+      </p>
+
+      {/* 1X2 表格 */}
+      {oneX2?.value?.outcomes && (
+        <div>
+          <h4 className="text-xs font-semibold text-ink-muted mb-1.5">胜平负</h4>
+          <MarketTable market={oneX2} oddsMode={oddsMode} />
+          <RiskFlags flags={oneX2.risk.flags} />
+        </div>
+      )}
+
+      {/* 其他玩法（紧凑） */}
+      {otherMarkets.length > 0 && (
+        <div className="space-y-3 border-t border-border pt-2">
+          {otherMarkets.map(([k, m]) => (
+            <div key={k}>
+              <MarketRow name={m.name} value={m.value} />
+              <RiskFlags flags={m.risk.flags} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* AI 诊断 */}
+      <AiDiagnosisPanel matchId={item.match_id} onDiagnosed={onDiagnosed} />
+    </div>
+  );
+}
+
+interface DetailMeta {
+  matchday?: string | null;
+  score?: string | null;
+  actual?: string | null;
+  hhad?: string | null;
+  picks?: string | null;
+  hit?: boolean | null;
+}
+
+interface ResultStats {
+  had: { home: number; draw: number; away: number };
+  hhad: { home: number; draw: number; away: number };
+  n?: number | null;
+  days?: number | null;
+  rate?: number | null;
+}
+
+// 该规则近 N 天实际赛果分布（胜平负 / 让球胜平负）
+function ResultStatsBox({ stats }: { stats: ResultStats }) {
+  const hadTotal = stats.had.home + stats.had.draw + stats.had.away;
+  const hhadTotal = stats.hhad.home + stats.hhad.draw + stats.hhad.away;
+  const pct = (v: number, t: number) => (t ? `${((v / t) * 100).toFixed(1)}%` : "—");
+  const row = (title: string, dist: { home: number; draw: number; away: number }, total: number) => (
+    <div className="flex items-center gap-3">
+      <span className="w-12 shrink-0 text-ink-muted">{title}</span>
+      {([["home", "胜"], ["draw", "平"], ["away", "负"]] as const).map(([k, zh]) => (
+        <span key={k} className="text-ink-muted whitespace-nowrap">
+          {zh} <b className="text-ink">{dist[k]}</b>
+          <span className="text-[11px] text-ink-muted ml-0.5">{pct(dist[k], total)}</span>
+        </span>
+      ))}
+    </div>
+  );
+  return (
+    <div className="bg-parchment-dark rounded px-3 py-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap mb-1.5">
+        <span className="text-xs font-semibold text-ink">实际赛果统计</span>
+        <span className="text-[11px] text-ink-muted">
+          近 {stats.days ?? "—"} 天 · 已结算 {stats.n ?? "—"} 场
+          {stats.rate != null ? ` · 规则命中 ${fmtPct(stats.rate)}` : ""}
+        </span>
+      </div>
+      <div className="space-y-1 text-xs">
+        {row("胜平负", stats.had, hadTotal)}
+        {row("让球", stats.hhad, hhadTotal)}
+      </div>
+    </div>
+  );
+}
+
+// 弹窗：复用左侧明细，附带实际赛果/命中
+function MatchDetailModal({
+  item, prediction, oddsMode, meta, resultStats, onClose, onDiagnosed,
+}: {
+  item: ValueAnalysisItem;
+  prediction: ValuePrediction | null;
+  oddsMode: "close" | "open";
+  meta?: DetailMeta | null;
+  resultStats?: ResultStats | null;
+  onClose: () => void;
+  onDiagnosed?: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 overflow-y-auto" onClick={onClose}>
+      <div
+        className="mx-auto my-8 w-[min(880px,calc(100vw-2rem))] bg-white rounded-lg shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-border">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs text-ink-muted">{meta?.matchday ?? item.kickoff?.slice(0, 10) ?? ""}</span>
+              <span className="text-xs text-ink-muted">{item.match_num ?? ""}</span>
+              <span className="text-xs text-moss">{item.league ?? ""}</span>
+              {prediction && (
+                <span className="text-xs font-semibold px-2 py-0.5 rounded bg-moss/10 text-moss border border-moss/20">
+                  规则：{prediction.label}
+                </span>
+              )}
+            </div>
+            <div className="font-semibold text-ink mt-1">
+              {item.home} <span className="text-ink-muted font-normal">vs</span> {item.away}
+            </div>
+            {meta && (meta.score || meta.actual) && (
+              <div className="flex items-center gap-3 text-xs mt-1 flex-wrap">
+                {meta.score && <span className="text-ink">比分 <b>{meta.score}</b></span>}
+                {meta.actual && (
+                  <span className="text-ink-muted">
+                    实际：{SIDE_ZH[meta.actual]}{meta.hhad ? ` / ${HHAD_ZH[meta.hhad]}` : ""}
+                  </span>
+                )}
+                {meta.picks && <span className="text-ink-muted">{meta.picks}</span>}
+                {meta.hit != null && (
+                  <span className={meta.hit ? "text-emerald-600 font-semibold" : "text-red-500 font-semibold"}>
+                    {meta.hit ? "命中" : "未中"}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <button onClick={onClose} className="text-ink-muted hover:text-ink shrink-0" title="关闭">✕</button>
+        </div>
+        <div className="px-4 py-3 space-y-3">
+          {resultStats && <ResultStatsBox stats={resultStats} />}
+          <MatchDetail item={item} prediction={prediction} oddsMode={oddsMode} onDiagnosed={onDiagnosed} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MatchCard({ item, labelStat, prediction, oddsMode, hasAi, aiPick, onSelectLabel, onDiagnosed }: { item: ValueAnalysisItem; labelStat?: PredictionLabelStat | null; prediction?: ValuePrediction | null; oddsMode: "close" | "open"; hasAi?: boolean; aiPick?: string | null; onSelectLabel: (label: string) => void; onDiagnosed?: () => void }) {
   const [open, setOpen] = useState(false);
   const a = item.analysis;
   const kickoff = item.kickoff ? item.kickoff.slice(11, 16) : "";
   const oneX2 = a?.markets?.["1x2"];
   const noBenchmark = !!a && (!oneX2 || oneX2.value?.verdict === "无基准");
-  const otherMarkets = a ? Object.entries(a.markets).filter(([k]) => k !== "1x2") : [];
 
   return (
     <div className="bg-white border border-border rounded-lg overflow-hidden">
@@ -234,6 +652,21 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
               规则：{prediction.label}
             </span>
           )}
+          {aiPick ? (
+            <span
+              title="AI 诊断的提取组合（展开详情查看）"
+              className="text-xs font-semibold px-2 py-0.5 rounded bg-indigo-50 text-indigo-600 border border-indigo-200 whitespace-nowrap"
+            >
+              AI：{aiPick}
+            </span>
+          ) : hasAi ? (
+            <span
+              title="已生成 AI 诊断（展开详情查看）"
+              className="text-xs px-2 py-0.5 rounded bg-indigo-50 text-indigo-600 border border-indigo-200 whitespace-nowrap"
+            >
+              AI 已诊断
+            </span>
+          ) : null}
           {a && !prediction && noBenchmark && (
             <span
               title="数据源未覆盖该赛事（如部分杯赛），缺少锐利盘基准，无法估值"
@@ -269,51 +702,8 @@ function MatchCard({ item, labelStat, prediction, oddsMode, onSelectLabel }: { i
       )}
 
       {open && a && (
-        <div className="px-4 pb-4 space-y-3 border-t border-border pt-3">
-          {/* 预测信息提取 */}
-          {prediction && (
-            <div className="text-xs rounded px-3 py-2 bg-moss/5 border border-moss/20 flex items-center gap-2 flex-wrap">
-              <span className="font-semibold text-ink">预测提取</span>
-              <span className="font-semibold text-moss">{prediction.label}</span>
-              {prediction.picks.length > 0 && (
-                <span className="text-ink-muted">（{prediction.picks.map((p) => p.label).join(" + ")}）</span>
-              )}
-            </div>
-          )}
-
-          {/* 数据源未覆盖提示 */}
-          {noBenchmark && (
-            <p className="text-xs rounded px-3 py-2 bg-amber-50 border border-amber-200 text-amber-800 leading-relaxed">
-              该场缺少锐利盘（Pinnacle/bet365）胜平负基准，无法做价值估值与规则提取；常见于数据源未覆盖的杯赛。
-            </p>
-          )}
-
-          {/* 视角二结论 */}
-          <p className="text-xs bg-parchment-dark rounded px-3 py-2 text-ink leading-relaxed">
-            <span className="font-semibold">视角二：</span>
-            {viewpoint2(item)}
-          </p>
-
-          {/* 1X2 表格 */}
-          {oneX2?.value?.outcomes && (
-            <div>
-              <h4 className="text-xs font-semibold text-ink-muted mb-1.5">胜平负</h4>
-              <MarketTable market={oneX2} oddsMode={oddsMode} />
-              <RiskFlags flags={oneX2.risk.flags} />
-            </div>
-          )}
-
-          {/* 其他玩法（紧凑） */}
-          {otherMarkets.length > 0 && (
-            <div className="space-y-3 border-t border-border pt-2">
-              {otherMarkets.map(([k, m]) => (
-                <div key={k}>
-                  <MarketRow name={m.name} value={m.value} />
-                  <RiskFlags flags={m.risk.flags} />
-                </div>
-              ))}
-            </div>
-          )}
+        <div className="px-4 pb-4 border-t border-border pt-3">
+          <MatchDetail item={item} prediction={prediction ?? null} oddsMode={oddsMode} onDiagnosed={onDiagnosed} />
         </div>
       )}
     </div>
@@ -334,6 +724,14 @@ export default function ValueAnalysis() {
   const [labelMatchesLoading, setLabelMatchesLoading] = useState(false);
   const [oddsMode, setOddsMode] = useState<"close" | "open">("open");
   const [statDays, setStatDays] = useState<number>(90);
+  const [aiDay, setAiDay] = useState<Map<number, string | null>>(new Map());
+  const [aiStats, setAiStats] = useState<AiDiagnosisStats | null>(null);
+  const [aiDayTick, setAiDayTick] = useState(0);
+  const [batch, setBatch] = useState<AiBatchStatus | null>(null);
+  const aiPollRef = useRef<number | null>(null);
+  const [detailItem, setDetailItem] = useState<ValueAnalysisItem | null>(null);
+  const [detailMeta, setDetailMeta] = useState<DetailMeta | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const { toast } = useToast();
 
   const copyLabelName = useCallback(async (text: string) => {
@@ -392,6 +790,64 @@ export default function ValueAnalysis() {
     return () => { alive = false; };
   }, [date]);
 
+  // 当日已诊断场次（卡片打标）
+  useEffect(() => {
+    if (tab !== "day" || !date) return;
+    let alive = true;
+    getAiDiagnosisDay({ date })
+      .then((d) => { if (alive) setAiDay(new Map(d.items.map((i) => [i.match_id, i.pick ?? null]))); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [date, tab, aiDayTick]);
+
+  // AI 诊断命中统计（与规则标签共用天数口径）
+  useEffect(() => {
+    if (tab !== "day") return;
+    let alive = true;
+    getAiDiagnosisStats({ days: statDays })
+      .then((d) => { if (alive) setAiStats(d); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [tab, statDays, aiDayTick]);
+
+  useEffect(() => () => {
+    if (aiPollRef.current) window.clearInterval(aiPollRef.current);
+  }, []);
+
+  const bumpAiDay = useCallback(() => setAiDayTick((x) => x + 1), []);
+
+  // 一键诊断当日全部（后台任务 + 轮询进度）
+  const handleBatchAi = useCallback(async () => {
+    if (!date) return;
+    try {
+      const r = await generateAiDiagnosisBatch({ date });
+      if (!r.running) {
+        toast("当日没有需要诊断的场次", "success");
+        bumpAiDay();
+        return;
+      }
+      toast(`已排队 ${r.queued} 场，后台生成中…`, "success");
+      setBatch({ running: true, date, total: r.queued, done: 0, failed: 0, last_error: null });
+      if (aiPollRef.current) window.clearInterval(aiPollRef.current);
+      aiPollRef.current = window.setInterval(async () => {
+        try {
+          const s = await getAiDiagnosisStatus();
+          setBatch(s);
+          if (!s.running) {
+            if (aiPollRef.current) window.clearInterval(aiPollRef.current);
+            aiPollRef.current = null;
+            bumpAiDay();
+            toast(`AI 诊断完成：成功 ${s.done}，失败 ${s.failed}`, s.failed ? "error" : "success");
+          }
+        } catch {
+          // 轮询失败忽略，等待下次
+        }
+      }, 4000);
+    } catch (e: any) {
+      toast(e?.response?.data?.detail ?? "批量诊断失败", "error");
+    }
+  }, [date, toast, bumpAiDay]);
+
   const handleCompute = async () => {
     setComputing(true);
     setError(null);
@@ -419,6 +875,39 @@ export default function ValueAnalysis() {
       ? (m.analysis?.prediction_open ?? null)
       : (m.analysis?.prediction ?? null);
   }, [oddsMode]);
+
+  // 右侧规则明细 → 弹窗查看该场价值分析（优先复用当日列表已加载数据）
+  const openMatchDetail = useCallback(async (mm: PredictionLabelMatch) => {
+    const meta: DetailMeta = {
+      matchday: mm.matchday, score: mm.score, actual: mm.actual,
+      hhad: mm.hhad, picks: mm.picks, hit: mm.prediction_hit,
+    };
+    const local = data?.matches?.find((x) => x.match_id === mm.match_id);
+    if (local) {
+      setDetailMeta(meta);
+      setDetailItem(local);
+      return;
+    }
+    setDetailLoading(true);
+    try {
+      const it = await getValueAnalysisMatch(mm.match_id);
+      if (!it || ("error" in (it as any))) {
+        toast("该场暂无可用的价值分析明细", "error");
+        return;
+      }
+      setDetailMeta(meta);
+      setDetailItem(it);
+    } catch {
+      toast("该场价值分析明细加载失败", "error");
+    } finally {
+      setDetailLoading(false);
+    }
+  }, [data, toast]);
+
+  const closeMatchDetail = useCallback(() => {
+    setDetailItem(null);
+    setDetailMeta(null);
+  }, []);
 
   // 规则标签按优选结果分组（胜 / 负 / 平）
   const labelGroups = useMemo(() => {
@@ -491,6 +980,14 @@ export default function ValueAnalysis() {
               className="border border-border rounded px-2 py-1 text-sm text-ink bg-white"
             />
             <button
+              onClick={handleBatchAi}
+              disabled={!!batch?.running}
+              title="按固定推理框架为当日每场比赛生成 AI 诊断"
+              className="px-3 py-1 rounded text-xs font-medium bg-white border border-moss text-moss disabled:opacity-50 hover:bg-moss/5"
+            >
+              {batch?.running ? `AI 诊断 ${batch.done}/${batch.total}` : "AI 诊断当日全部"}
+            </button>
+            <button
               onClick={handleCompute}
               disabled={computing}
               className="px-3 py-1 rounded text-xs font-medium bg-moss text-white disabled:opacity-50 hover:opacity-90"
@@ -543,6 +1040,21 @@ export default function ValueAnalysis() {
                   <span className={`font-semibold ${data.computed_count === data.total ? "text-emerald-600" : "text-amber-600"}`}>
                     {data.computed_count} / {data.total}
                   </span>
+                </div>
+                <div
+                  className="bg-white border border-border rounded-lg px-4 py-2"
+                  title={aiStats?.by_pick?.map((p) => `${p.pick} ${p.hit}/${p.n}`).join(" ｜ ") || ""}
+                >
+                  <span className="text-ink-muted">AI 诊断命中 </span>
+                  <span className="font-semibold text-ink">
+                    {aiStats ? `${aiStats.hit}/${aiStats.n}` : "—"}
+                  </span>
+                  {aiStats?.rate != null && (
+                    <span className={`ml-1 font-semibold ${rateColor(aiStats.rate)}`}>{fmtPct(aiStats.rate)}</span>
+                  )}
+                  {!!aiStats?.pending && (
+                    <span className="ml-1 text-[11px] text-ink-muted">待结算 {aiStats.pending}</span>
+                  )}
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -662,7 +1174,10 @@ export default function ValueAnalysis() {
                           prediction={pred}
                           labelStat={pred?.label ? labelRateMap.get(pred.label) : null}
                           oddsMode={oddsMode}
+                          hasAi={aiDay.has(m.match_id)}
+                          aiPick={aiDay.get(m.match_id) ?? null}
                           onSelectLabel={setSelectedLabel}
+                          onDiagnosed={bumpAiDay}
                         />
                       );
                     })}
@@ -720,25 +1235,32 @@ export default function ValueAnalysis() {
                     <ul className="space-y-2.5">
                       {labelMatches.matches.map((mm, i) => (
                         <li key={i} className="text-xs border-b border-border pb-2.5 last:border-0 last:pb-0">
-                          <div className="flex items-center gap-1 flex-wrap text-ink-muted">
-                            <span>{mm.matchday.slice(5)}</span>
-                            <span>{mm.match_num ?? ""}</span>
-                            <span className="text-moss">{mm.league ?? ""}</span>
-                          </div>
-                          <div className="font-medium text-ink mt-0.5">
-                            {mm.home} vs {mm.away}
-                            {mm.kickoff && <span className="text-ink-muted font-normal"> {mm.kickoff}</span>}
-                          </div>
-                          <div className="flex items-center gap-2 mt-1 flex-wrap">
-                            <span className="font-semibold text-ink">{mm.score}</span>
-                            <span className={mm.prediction_hit ? "text-emerald-600 font-medium" : "text-red-500 font-medium"}>
-                              {mm.prediction_hit ? "命中" : "未中"}
-                            </span>
-                            <span className="text-ink-muted">{mm.picks}</span>
-                          </div>
-                          <div className="text-ink-muted mt-0.5">
-                            实际：{SIDE_ZH[mm.actual]}{mm.hhad ? ` / ${HHAD_ZH[mm.hhad]}` : ""}
-                          </div>
+                          <button
+                            onClick={() => openMatchDetail(mm)}
+                            title="查看该场价值分析（EV 明细）"
+                            className="w-full text-left rounded px-1 -mx-1 py-0.5 hover:bg-highlight/40 transition-colors"
+                          >
+                            <div className="flex items-center gap-1 flex-wrap text-ink-muted">
+                              <span>{mm.matchday.slice(5)}</span>
+                              <span>{mm.match_num ?? ""}</span>
+                              <span className="text-moss">{mm.league ?? ""}</span>
+                              <span className="ml-auto text-[11px] text-moss/80">EV 明细 ›</span>
+                            </div>
+                            <div className="font-medium text-ink mt-0.5">
+                              {mm.home} vs {mm.away}
+                              {mm.kickoff && <span className="text-ink-muted font-normal"> {mm.kickoff}</span>}
+                            </div>
+                            <div className="flex items-center gap-2 mt-1 flex-wrap">
+                              <span className="font-semibold text-ink">{mm.score}</span>
+                              <span className={mm.prediction_hit ? "text-emerald-600 font-medium" : "text-red-500 font-medium"}>
+                                {mm.prediction_hit ? "命中" : "未中"}
+                              </span>
+                              <span className="text-ink-muted">{mm.picks}</span>
+                            </div>
+                            <div className="text-ink-muted mt-0.5">
+                              实际：{SIDE_ZH[mm.actual]}{mm.hhad ? ` / ${HHAD_ZH[mm.hhad]}` : ""}
+                            </div>
+                          </button>
                         </li>
                       ))}
                     </ul>
@@ -755,6 +1277,29 @@ export default function ValueAnalysis() {
 
       {tab === "history" && <ValueHistory />}
       {tab === "parlay" && <ValueParlay />}
+
+      {detailLoading && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20">
+          <div className="bg-white rounded-lg shadow px-4 py-2 text-xs text-ink">加载中…</div>
+        </div>
+      )}
+      {detailItem && (
+        <MatchDetailModal
+          item={detailItem}
+          prediction={getEffPrediction(detailItem)}
+          oddsMode={oddsMode}
+          meta={detailMeta}
+          resultStats={{
+            had: labelMatchesStats.had,
+            hhad: labelMatchesStats.hhad,
+            n: labelMatches?.n ?? null,
+            days: labelMatches?.days ?? null,
+            rate: labelMatches?.rate ?? null,
+          }}
+          onClose={closeMatchDetail}
+          onDiagnosed={bumpAiDay}
+        />
+      )}
     </div>
   );
 }

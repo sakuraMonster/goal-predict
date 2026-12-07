@@ -17,7 +17,7 @@ import httpx
 
 from app.predictor.models.value_analysis import actual_hhad
 
-PROMPT_VERSION = "v10"
+PROMPT_VERSION = "v13"
 
 MODE_CN = {"had": "胜平负", "hhad": "让球胜平负", "mixed": "胜平负+让球"}
 _MODE_ALLOWED = {
@@ -27,19 +27,32 @@ _MODE_ALLOWED = {
 }
 _MODE_EXAMPLE = {"had": "胜+平", "hhad": "让平+让负", "mixed": "平+让负"}
 
-_PROMPT_TEMPLATE = """你是「竞彩足球价值分析」的诊断助手。系统会在你的输出前自动附上「一、赛前信息」（表格与盘口数据，已由系统生成，数字准确），其中包含本场「预测提取」的规则与选项。你只需要按下面固定结构输出「二、按你的框架推」和「三、落点」，不要重复或改写赛前信息。
+_RULES_HHAD = """2. 让球口径的组合只差一件事（必须严格执行）：
+   两组双选都覆盖「让球方赢 1 球」，这是共有交集，绝不能作为二选一依据；
+   真正的差别是「让球方净胜 2+」vs「让球方不胜（平或负）」。
+   让球线为负 = 主队让球（让球方 = 主队）：净胜2+ → 让胜+让平；不胜 → 让平+让负。
+   让球线为正 = 客队让球（让球方 = 客队）：净胜2+ → 让平+让负；不胜 → 让胜+让平。
+3. 「让负」不等于「直接负」，它包含平局；必要时做分解（如「让负 10 场 = 平局 6 场 + 主负 4 场」）。
+4. 系统已在证据包给出【系统判定】：由固定打分表（大胜分 vs 不胜分）算出并锁定 PICK。
+   你必须输出与【系统判定】完全相同的组合，不得更换；正文只负责解释这个判定。
+5. 禁止使用「小胜为主 / 赢 1 球 / 主队赢球」这类两组共有的表述作为选择理由。
+6. 只能使用证据包中的数字与事实，缺什么就写「证据不足」，不得编造。
+7. 赛前口径：证据不含赛果，也不要假设赛果。"""
+
+_RULES_OTHER = """2. 系统已在证据包给出【系统判定】：本场口径与预测提取一致，判定直接沿用预测提取的选项（等价组合）。
+   你必须输出与【系统判定】完全相同的组合，不得更换；正文只负责解释这个判定。
+3. 禁止用「状态不错」「实力较强」等空话替代数字依据。
+4. 只能使用证据包中的数字与事实，缺什么就写「证据不足」，不得编造。
+5. 赛前口径：证据不含赛果，也不要假设赛果。"""
+
+_PROMPT_TEMPLATE = """你是「竞彩足球价值分析」的诊断助手。系统会在你的输出前自动附上「一、赛前信息」（表格与盘口数据，已由系统生成，数字准确），其中包含本场「预测提取」的规则、选项与【系统判定】。你只需要按下面固定结构输出「二、按你的框架推」和「三、落点」，不要重复或改写赛前信息。
 
 【硬性口径（不得违背）】
 1. 本场诊断口径必须与「预测提取」一致（本场为：{mode_cn}）。
-   预测提取是胜平负 → 你只能从「胜 / 平 / 负」里选；
-   是让球胜平负 → 只能从「让胜 / 让平 / 让负」里选；
-   混合 → 六项都可选。禁止跨口径乱用。
-2. 「让负」不等于「直接负」，它包含平局；必要时做分解（如「让负 10 场 = 平局 6 场 + 主负 4 场」）。仅在让球口径下适用。
-3. 让球口径下：「让胜+让平」= 主队赢球；「让平+让负」= 主队赢 1 球或不胜。
-4. 先判断方向（谁更可能打出），再判断幅度（大胜 / 小胜 / 不胜）。
-5. 预测提取是规则给出的参考选项。你要基于证据独立判断：可以采纳，也可以否决并给出同口径的另一组选择，但不得无推理照抄。
-6. 只能使用证据包中的数字与事实，缺什么就写「证据不足」，不得编造。
-7. 赛前口径：证据不含赛果，也不要假设赛果。
+   预测提取是胜平负 → 只能从「胜 / 平 / 负」里解释；
+   是让球胜平负 → 只能从「让胜 / 让平 / 让负」里解释；
+   混合 → 六项都可解释。禁止跨口径乱用。
+{rules_block}
 
 【写作要求】
 - 严格按下方标题与顺序，不增删小节、不改标题文字。
@@ -65,12 +78,13 @@ _PROMPT_TEMPLATE = """你是「竞彩足球价值分析」的诊断助手。系�
 - 组合覆盖对比：
 
 ## 三、落点
-- 方向：（一句话：主队占优 / 均势 / 客队占优，并点明是「偏主队赢球」还是「偏主队不胜」）
-- 幅度：（只填一类：大胜为主 / 小胜为主 / 不胜为主）
-- 本场选：（口径 {mode_cn}，从 {allowed} 中选 1~2 项，用 + 连接；须与预测提取同口径）
+- 方向：（一句话：主队占优 / 均势 / 客队占优；仅作描述，不要求与组合绑定）
+- 幅度：（只填一类：大胜为主 / 小胜为主 / 不胜为主；仅作描述，不得作为选择依据）
+- 本场选：直接抄【系统判定】的组合，不得修改
+- 判定依据：（引用【系统判定】的大胜分/不胜分，或「跟随预测提取」，并列出 1~2 条关键数字）
 判断依据一句话：（不超过 50 字）
 
-PICK:（必须单独一行，只输出 {allowed} 中 1~2 项，如 PICK:{example}，不得输出其他内容）
+PICK:（必须单独一行，且必须等于【系统判定】的组合，如 PICK:{example}）
 """
 
 
@@ -79,6 +93,7 @@ def build_system_prompt(mode: str = "hhad") -> str:
     mode = mode if mode in MODE_CN else "mixed"
     return _PROMPT_TEMPLATE.format(
         mode_cn=MODE_CN[mode],
+        rules_block=_RULES_HHAD if mode == "hhad" else _RULES_OTHER,
         allowed=_MODE_ALLOWED[mode],
         example=_MODE_EXAMPLE[mode],
     )
@@ -175,7 +190,7 @@ def llm_config() -> dict:
         "base_url": os.getenv("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/"),
         "api_key": os.getenv("LLM_API_KEY", ""),
         "model": os.getenv("LLM_MODEL", "deepseek-chat"),
-        "temperature": float(os.getenv("LLM_TEMPERATURE", "0.2")),
+        "temperature": float(os.getenv("LLM_TEMPERATURE", "0")),
         "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "2500")),
         "timeout": float(os.getenv("LLM_TIMEOUT", "90")),
     }
@@ -233,6 +248,15 @@ def render_evidence(ev: dict) -> str:
     if pred.get("label"):
         lines.append(f"【预测提取】规则={pred['label']}；口径={MODE_CN.get(pred.get('mode'), '')}；"
                      f"选项={' + '.join(pred.get('picks') or [])}")
+
+    dec = ev.get("decision") or {}
+    if dec.get("pick"):
+        if dec.get("big") is not None:
+            agree = "一致" if dec.get("agree") else "不一致"
+            lines.append(f"【系统判定】让球方={dec.get('f')}；大胜分={dec['big']}，不胜分={dec['notwin']}"
+                         f" → 组合={dec['pick']}（依据：{dec.get('basis')}；预测提取={dec.get('pred_pick') or '—'}，{agree}）")
+        else:
+            lines.append(f"【系统判定】口径={MODE_CN.get(dec.get('mode'), '')}；跟随预测提取 → 组合={dec['pick']}")
 
     r = ev.get("rule") or {}
     if r.get("n"):
@@ -349,6 +373,13 @@ def evidence_block(ev: dict) -> str:
     if pred.get("label"):
         lines.append(f"- 预测提取（{MODE_CN.get(pred.get('mode'), '')}）：规则 {pred['label']}；"
                      f"选项 {' + '.join(pred.get('picks') or [])}")
+    dec = ev.get("decision") or {}
+    if dec.get("pick"):
+        if dec.get("big") is not None:
+            lines.append(f"- 系统判定（{dec.get('f')}让球）：大胜分 {dec['big']} vs 不胜分 {dec['notwin']}"
+                         f" → {dec['pick']}（{dec.get('basis')}）")
+        else:
+            lines.append(f"- 系统判定（{MODE_CN.get(dec.get('mode'), '')}）：跟随预测提取 → {dec['pick']}")
     if mk.get("had_jczq"):
         o = mk["had_jczq"]
         extra = ""

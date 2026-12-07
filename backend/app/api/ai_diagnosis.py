@@ -304,6 +304,123 @@ def _prediction_info(pred: dict | None) -> dict | None:
     return {"label": pred.get("label"), "mode": mode, "picks": labels}
 
 
+_PICK_ORDER = {"让胜": 0, "让平": 1, "让负": 2, "胜": 3, "平": 4, "负": 5}
+
+
+def _join_picks(labels: list[str]) -> str | None:
+    legs = [x for x in labels if x in _PICK_ORDER]
+    if not legs or len(legs) > 2:
+        return None
+    return "+".join(sorted(dict.fromkeys(legs), key=lambda t: _PICK_ORDER[t]))
+
+
+def _decide(ev: dict) -> dict | None:
+    """确定性判定：把「净胜2+ vs 不胜」做成固定打分表，锁定组合选择。
+
+    - 胜平负/混合口径且有预测提取：直接跟随预测提取的选项。
+    - 让球口径：按 6 项对称打分（大胜分 vs 不胜分）比较；
+      平票时优先跟随预测提取（含第三种组合），无预测时才按组合覆盖率择优。
+    - 预测提取缺失但有让球线：同样走让球打分兜底，避免退回 LLM 自由生成。
+    """
+    pred = ev.get("prediction") or {}
+    mode = pred.get("mode") or "mixed"
+    pred_pick = _join_picks(pred.get("picks") or [])
+    if mode != "hhad" and pred_pick:
+        return {"pick": pred_pick, "mode": mode, "basis": "跟随预测提取",
+                "pred_pick": pred_pick, "agree": True}
+
+    try:
+        line = float(ev["match"].get("line"))
+    except (TypeError, ValueError):
+        line = None
+    if not line:
+        if not pred_pick:
+            return None
+        return {"pick": pred_pick, "mode": mode, "basis": "无让球线，跟随预测提取",
+                "pred_pick": pred_pick, "agree": True}
+
+    fallback_no_pred = not pred_pick
+    if line < 0:  # 主队让球，让球方=主队
+        f_home = True
+        big_combo, notwin_combo = "让胜+让平", "让平+让负"
+        big_out, notwin_out = "home", "away"
+        f_split = (ev.get("home_team") or {}).get("split") or {}
+        o_split = (ev.get("away_team") or {}).get("split") or {}
+        f_sum = (ev.get("home_team") or {}).get("summary") or {}
+        o_sum = (ev.get("away_team") or {}).get("summary") or {}
+    else:  # 客队让球，让球方=客队
+        f_home = False
+        big_combo, notwin_combo = "让平+让负", "让胜+让平"
+        big_out, notwin_out = "away", "home"
+        f_split = (ev.get("away_team") or {}).get("split") or {}
+        o_split = (ev.get("home_team") or {}).get("split") or {}
+        f_sum = (ev.get("away_team") or {}).get("summary") or {}
+        o_sum = (ev.get("home_team") or {}).get("summary") or {}
+
+    big = notwin = 0
+    # 1 对手整体崩盘（近10场净负3+）
+    if o_sum.get("big_losses", 0) >= 2:
+        big += 1
+    else:
+        notwin += 1
+    # 2 对位崩盘（对手在对应主/客场净负3+）
+    if o_split.get("big_losses", 0) >= 1:
+        big += 1
+    else:
+        notwin += 1
+    # 3 让球方大胜样本（对应主/客场净胜2+）
+    if f_split.get("big_wins", 0) >= 3:
+        big += 1
+    else:
+        notwin += 1
+    # 4 让球去水概率差 ≥10pp
+    dev = (ev.get("market") or {}).get("hhad_devig") or {}
+    dp_big, dp_not = dev.get(big_out), dev.get(notwin_out)
+    if dp_big is not None and dp_not is not None:
+        if dp_big - dp_not >= 0.10:
+            big += 1
+        elif dp_not - dp_big >= 0.10:
+            notwin += 1
+    # 5 规则组合覆盖率差 ≥15pp
+    combo = (ev.get("rule") or {}).get("combo") or {}
+    cr_big = (combo.get(big_combo) or {}).get("rate")
+    cr_not = (combo.get(notwin_combo) or {}).get("rate")
+    if cr_big is not None and cr_not is not None:
+        if cr_big - cr_not >= 0.15:
+            big += 1
+        elif cr_not - cr_big >= 0.15:
+            notwin += 1
+    # 6 同规则最近 3 场的决定性赛果
+    big_label = _HH_CN[big_out]
+    not_label = _HH_CN[notwin_out]
+    outs = [x.get("outcome") for x in (ev.get("recent_same_rule") or [])]
+    if outs.count(big_label) >= 2:
+        big += 1
+    elif outs.count(not_label) >= 2:
+        notwin += 1
+
+    if big > notwin:
+        pick = big_combo
+        basis = f"大胜分 {big} > 不胜分 {notwin}"
+    elif notwin > big:
+        pick = notwin_combo
+        basis = f"不胜分 {notwin} > 大胜分 {big}"
+    elif pred_pick:
+        pick = pred_pick
+        basis = f"平票 {big}:{notwin}，跟随预测提取"
+    else:
+        pick = big_combo if (cr_big or 0) >= (cr_not or 0) else notwin_combo
+        basis = f"平票 {big}:{notwin}，按规则组合覆盖率择优"
+    if fallback_no_pred:
+        basis = "无预测提取，" + basis
+    return {
+        "pick": pick, "mode": mode, "big": big, "notwin": notwin,
+        "f": "主队" if f_home else "客队",
+        "big_combo": big_combo, "notwin_combo": notwin_combo,
+        "pred_pick": pred_pick, "agree": pick == pred_pick, "basis": basis,
+    }
+
+
 async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | None = None) -> dict | None:
     row = await _load_match(db, match_id)
     if not row:
@@ -385,7 +502,7 @@ async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | Non
     for i in inj_rows:
         inj[i.team_id].append(i.player_name or "未知")
 
-    return {
+    out = {
         "match": {
             "id": int(m.id),
             "matchday": day.isoformat(),
@@ -421,6 +538,8 @@ async def build_evidence(db: AsyncSession, match_id: int, pool_cache: dict | Non
             "away": inj.get(m.away_team_id, []),
         },
     }
+    out["decision"] = _decide(out)
+    return out
 
 
 async def _cached(db: AsyncSession, match_id: int):
@@ -442,6 +561,7 @@ def _out(row: AiDiagnosis) -> dict:
         "prompt_version": row.prompt_version,
         "content": row.content,
         "pick": row.pick,
+        "evidence_hash": row.evidence_hash,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
 
@@ -462,7 +582,15 @@ async def _settle_of(db: AsyncSession, match_id: int):
     return f"{m.home_score}-{m.away_score}", hhad, float(line), diff
 
 
-async def generate_one(db: AsyncSession, match_id: int, force: bool = False, pool_cache: dict | None = None) -> dict:
+async def generate_one(
+    db: AsyncSession, match_id: int, force: bool = False,
+    rebuild: bool = False, pool_cache: dict | None = None,
+) -> dict:
+    """生成单场诊断。
+
+    确定性约束：同一证据包（evidence_hash 相同）+ 同一模型/提示词版本，默认直接复用已有结果，
+    即使 force=True 也不重新采样；只有证据变化或显式 rebuild=True 才真正调用 LLM。
+    """
     cfg = llm_config()
     if not cfg["api_key"]:
         raise LLMNotConfigured("未配置 LLM_API_KEY，请在服务器 .env 中填写后重启后端")
@@ -474,12 +602,17 @@ async def generate_one(db: AsyncSession, match_id: int, force: bool = False, poo
     if ev is None:
         raise HTTPException(status_code=404, detail="比赛不存在")
     text = render_evidence(ev)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    row = await _cached(db, match_id)
+    if row and row.evidence_hash == digest and not rebuild:
+        return _out(row)
     mode = ((ev.get("prediction") or {}).get("mode")) or "mixed"
     body_raw = await chat(build_system_prompt(mode), text)
     body, pick = parse_pick(body_raw)
+    locked = (ev.get("decision") or {}).get("pick")
+    if locked:
+        pick = locked
     content = evidence_block(ev) + "\n\n" + body
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    row = await _cached(db, match_id)
     if row:
         row.content = content
         row.evidence_hash = digest
@@ -665,9 +798,14 @@ async def ai_get(match_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{match_id}")
-async def ai_generate(match_id: int, force: bool = Query(False), db: AsyncSession = Depends(get_db)):
+async def ai_generate(
+    match_id: int,
+    force: bool = Query(False),
+    rebuild: bool = Query(False, description="证据未变时也强制重新调用 LLM（默认 False，保证同证据同结果）"),
+    db: AsyncSession = Depends(get_db),
+):
     try:
-        res = await generate_one(db, match_id, force)
+        res = await generate_one(db, match_id, force, rebuild=rebuild)
     except LLMNotConfigured as e:
         raise HTTPException(status_code=400, detail=str(e))
     except LLMError as e:

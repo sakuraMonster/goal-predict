@@ -27,6 +27,36 @@ const HIT_BADGE = (hit: boolean | null | undefined) =>
     <span className="inline-block px-2 py-0.5 rounded text-xs bg-red-100 text-red-600">未中</span>
   );
 
+const AI_STATUS_STYLE: Record<string, { cls: string; text: string }> = {
+  exact: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", text: "AI一致" },
+  inside: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", text: "AI收窄" },
+  outside: { cls: "bg-amber-50 text-amber-700 border-amber-200", text: "AI分歧" },
+  conflict: { cls: "bg-red-50 text-red-600 border-red-200", text: "AI冲突" },
+};
+
+function AiBadge({
+  pick,
+  status,
+  className = "",
+}: {
+  pick?: string | null;
+  status?: string | null;
+  className?: string;
+}) {
+  if (!pick) return null;
+  const s = status ? AI_STATUS_STYLE[status] : undefined;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] ${
+        s?.cls ?? "bg-indigo-50 text-indigo-600 border-indigo-200"
+      } ${className}`}
+      title="AI 诊断组合：与规则提取一致/收窄会加分，冲突会降权或排除"
+    >
+      AI：{pick}{s ? ` · ${s.text}` : ""}
+    </span>
+  );
+}
+
 function LegLine({ leg, kind }: { leg: VParlayLeg; kind: "single" | "double" }) {
   const opt = kind === "single" && leg.single
     ? `${leg.single.label} @${fmtOdds(leg.single.odds)}（收窄 ${fmtPct(leg.single.rate)}）`
@@ -43,13 +73,17 @@ function LegLine({ leg, kind }: { leg: VParlayLeg; kind: "single" | "double" }) 
       <div className="text-sm font-semibold text-ink mt-0.5">
         {leg.home} vs {leg.away}
       </div>
-      <div className="text-xs mt-1">
-        <span className="inline-block px-1.5 py-0.5 rounded bg-moss/10 text-moss mr-2">{leg.rule}</span>
+      <div className="text-xs mt-1 flex flex-wrap items-center gap-1.5">
+        <span className="inline-block px-1.5 py-0.5 rounded bg-moss/10 text-moss">{leg.rule}</span>
         <span className="text-ink">{opt}</span>
+        <AiBadge pick={leg.ai_pick} status={leg.ai_status} />
       </div>
       <div className="text-[11px] text-ink-muted mt-1">
         规则命中率 {fmtPct(leg.rule_rate)}
         {kind === "single" && leg.narrow_rate != null ? ` · 收窄命中率 ${fmtPct(leg.narrow_rate)}` : ""}
+        {kind === "single" && leg.single?.rate_fused != null && leg.single.rate_fused !== leg.single.rate
+          ? ` · 融合 ${fmtPct(leg.single.rate_fused)}`
+          : ""}
       </div>
     </div>
   );
@@ -125,6 +159,7 @@ function PoolCard({ item, kind }: { item: VParlayPoolSingle | VParlayPoolDouble;
         <div className="flex items-center gap-1">
           {item.selected_A && <span className="px-1.5 py-0.5 rounded bg-moss/10 text-moss font-semibold">A</span>}
           {isSingle && s.selected_B && <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold">B</span>}
+          {isSingle && s.selected_C && <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">C</span>}
           {HIT_BADGE(item.hit)}
         </div>
       </div>
@@ -133,11 +168,16 @@ function PoolCard({ item, kind }: { item: VParlayPoolSingle | VParlayPoolDouble;
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="inline-block px-1.5 py-0.5 rounded bg-moss/10 text-moss">{item.rule}</span>
         {item.deep && <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">深盘让球·备用</span>}
+        <AiBadge pick={item.ai_pick} status={item.ai_status} />
         <span className="text-ink">提取：{item.picks.map((p) => `${p.label}@${fmtOdds(p.odds)}`).join(" + ")}</span>
       </div>
       <div className="mt-1 text-ink">
         {isSingle ? (
-          <>收窄单选：<span className="font-semibold text-moss">{s.option}@{fmtOdds(s.odds)}</span></>
+          <>
+            收窄单选：<span className="font-semibold text-moss">{s.option}@{fmtOdds(s.odds)}</span>
+            {s.ai_cover === true && <span className="ml-2 text-[11px] text-emerald-600">AI支持</span>}
+            {s.ai_cover === false && <span className="ml-2 text-[11px] text-red-500">AI未覆盖</span>}
+          </>
         ) : (
           <>
             双选（原样）：<span className="text-ink-muted">最低赔 {fmtOdds(d.min_odds)}</span>
@@ -155,6 +195,9 @@ function PoolCard({ item, kind }: { item: VParlayPoolSingle | VParlayPoolDouble;
       <div className="mt-1 flex flex-wrap gap-x-4">
         <span>规则命中率 <b>{fmtPct(item.rule_rate)}</b></span>
         <span>收窄命中率 <b>{fmtPct(item.narrow_rate)}</b></span>
+        {item.rate_fused != null && (
+          <span>融合命中率 <b className={item.ai_status === "conflict" ? "text-red-500" : "text-emerald-600"}>{fmtPct(item.rate_fused)}</b></span>
+        )}
         <span className="text-ink-muted">样本 {item.n}</span>
       </div>
       <div className="mt-1 text-ink-muted">命中选项分布：<span className="text-ink"><HitDistLine items={item.hit_dist} /></span></div>
@@ -167,12 +210,13 @@ function PoolCard({ item, kind }: { item: VParlayPoolSingle | VParlayPoolDouble;
 function DetailBody({ data }: { data: VParlayResponse }) {
   const A = data.plans?.A ?? null;
   const B = data.plans?.B ?? null;
+  const C = data.plans?.C ?? null;
   if (!data.computed) {
     return <div className="text-sm text-amber-600">{data.message ?? "当日无数据"}</div>;
   }
   return (
     <div className="flex flex-col gap-5">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {A ? (
           <PlanCard title="方案A · 单选 + 双选" targetRoi={A.target_roi} tickets={A.tickets}
             parlayOdds={A.parlay_odds} hitRoi={A.hit_roi} hit={A.hit} payout={A.payout}>
@@ -192,6 +236,17 @@ function DetailBody({ data }: { data: VParlayResponse }) {
           </PlanCard>
         ) : (
           <div className="bg-white border border-border rounded-xl p-4 text-sm text-ink-muted">方案B：当日无满足条件的组合</div>
+        )}
+        {C ? (
+          <PlanCard title="方案C · AI共识双单选" targetRoi={C.target_roi} tickets={C.tickets}
+            parlayOdds={C.parlay_odds} hitRoi={C.hit_roi} hit={C.hit} payout={C.payout}>
+            <LegLine leg={C.leg1} kind="single" />
+            <LegLine leg={C.leg2} kind="single" />
+          </PlanCard>
+        ) : (
+          <div className="bg-white border border-border rounded-xl p-4 text-sm text-ink-muted">
+            方案C：当日无 AI 共识组合（需先对当日比赛生成 AI 诊断，且 AI 与提取方向一致）
+          </div>
         )}
       </div>
 
@@ -219,7 +274,13 @@ function DetailBody({ data }: { data: VParlayResponse }) {
       <div className="text-[11px] text-ink-muted leading-relaxed">
         规则：初盘提取 → 单选腿用原始收窄命中率 / 双选腿用原始规则命中率 → 排除高热门(竞彩最低赔&lt;1.60) →
         第三档联赛(日职/日乙/韩K)严格次选 → 两腿不同联赛优先 → 五大联赛优先 → 同命中率时主导赔率更低（隐含概率更高）优先。
-        方案A ROI≥{data.rules.roi_A}（2注，串≥{data.rules.roi_A * 2}），方案B ROI≥{data.rules.roi_B}（1注，串≥{data.rules.roi_B}）。
+        方案A ROI≥{data.rules.roi_A}（2注，串≥{data.rules.roi_A * 2}），方案B ROI≥{data.rules.roi_B}（1注，串≥{data.rules.roi_B}），
+        方案C ROI≥{data.rules.roi_C}（1注，仅取 AI 覆盖单选方向的场次）。
+        <br />
+        AI 融合：AI 组合与规则提取一致 +{(data.rules.ai_adjust?.exact ?? 0) * 100}pp、AI 在提取范围内收窄 +
+        {(data.rules.ai_adjust?.inside ?? 0) * 100}pp、部分分歧 {(data.rules.ai_adjust?.outside ?? 0) * 100}pp、
+        方向冲突 {(data.rules.ai_adjust?.conflict ?? 0) * 100}pp；冲突场次优先排除，候选不足时才回退。
+        当日 AI 已诊断 {data.ai_covered} 场。
       </div>
     </div>
   );
@@ -322,6 +383,7 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
             {winSelect}
             <span className="text-xs text-ink-muted">
               初盘口径 · 规则样本 {data?.model_n ?? "—"} · 命中率窗口 {data?.rules.window_days ? `近${data.rules.window_days}天` : "全部历史"} · 排除高热门(最低赔&lt;{data?.rules.fav_min ?? "1.60"})
+              {data ? ` · AI 已诊断 ${data.ai_covered} 场` : ""}
             </span>
           </div>
           {loading && <div className="text-sm text-ink-muted">加载中…</div>}
@@ -347,10 +409,11 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
           </div>
 
           {history && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {([
                 { k: "A", title: "方案A 汇总（单选+双选 · 2注）", s: history.summary.A },
                 { k: "B", title: "方案B 汇总（双单选 · 1注）", s: history.summary.B },
+                { k: "C", title: "方案C 汇总（AI共识 · 1注）", s: history.summary.C },
               ] as const).map(({ k, title, s }) => (
                 <div key={k} className="bg-white border border-border rounded-xl p-3">
                   <div className="font-heading font-semibold text-ink text-sm mb-1">{title}</div>
@@ -375,6 +438,7 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
                     <th className="text-left py-2 px-2 whitespace-nowrap">日期</th>
                     <th className="text-left py-2 px-2">方案A（单选+双选）</th>
                     <th className="text-left py-2 px-2">方案B（双单选）</th>
+                    <th className="text-left py-2 px-2">方案C（AI共识）</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -403,6 +467,18 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
                             <span>串 {fmtOdds(it.B.parlay_odds)}</span>
                             {HIT_BADGE(it.B.hit)}
                             {it.B.payout > 0 && <span className="text-emerald-600">返{it.B.payout.toFixed(2)}</span>}
+                          </div>
+                        ) : <span className="text-ink-muted">无</span>}
+                      </td>
+                      <td className="py-2 px-2">
+                        {it.C ? (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-indigo-600">{it.C.leg1.option}@{fmtOdds(it.C.leg1.odds)}</span>
+                            <span className="text-ink-muted">+</span>
+                            <span className="text-indigo-600">{it.C.leg2.option}@{fmtOdds(it.C.leg2.odds)}</span>
+                            <span>串 {fmtOdds(it.C.parlay_odds)}</span>
+                            {HIT_BADGE(it.C.hit)}
+                            {it.C.payout > 0 && <span className="text-emerald-600">返{it.C.payout.toFixed(2)}</span>}
                           </div>
                         ) : <span className="text-ink-muted">无</span>}
                       </td>

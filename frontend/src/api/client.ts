@@ -1261,6 +1261,7 @@ export const getPredictionLabelMatches = (params: { label: string; days?: number
   api.get("/value-analysis/prediction-label-matches", { params }).then((r) => r.data as PredictionLabelMatchesResponse);
 
 // ===== 价值分析 · 串关方案 =====
+export type AiFusionStatus = "exact" | "inside" | "outside" | "conflict";
 export interface VParlayPick {
   market: string;
   outcome: string;
@@ -1274,6 +1275,11 @@ export interface VParlaySingle {
   odds: number;
   hit: boolean | null;
   rate: number | null;
+  rate_fused?: number | null;
+  ai_cover?: boolean | null;
+  ai_adjust?: number;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
 }
 export interface VParlayLeg {
   match_id: number;
@@ -1289,6 +1295,10 @@ export interface VParlayLeg {
   narrow_option: string | null;
   picks: VParlayPick[];
   hit: boolean | null;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
+  ai_note?: string | null;
+  ai_cover?: boolean | null;
   single?: VParlaySingle;
 }
 export interface VParlayPlanA {
@@ -1311,6 +1321,7 @@ export interface VParlayPlanB {
   hit: boolean | null;
   payout: number | null;
 }
+export type VParlayPlanC = VParlayPlanB;
 export interface VParlayDistItem {
   option: string;
   count: number;
@@ -1332,6 +1343,7 @@ export interface VParlayPoolSingle extends VParlayStatMeta {
   option: string;
   odds: number;
   rate: number;
+  rate_fused?: number | null;
   rule_rate: number;
   narrow_rate: number;
   picks: VParlayPick[];
@@ -1340,8 +1352,14 @@ export interface VParlayPoolSingle extends VParlayStatMeta {
   score?: string | null;
   actual?: string | null;
   hhad?: string | null;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
+  ai_cover?: boolean | null;
+  ai_adjust?: number;
+  ai_note?: string | null;
   selected_A: boolean;
   selected_B: boolean;
+  selected_C?: boolean;
   hit: boolean | null;
 }
 export interface VParlayPoolDouble extends VParlayStatMeta {
@@ -1353,6 +1371,7 @@ export interface VParlayPoolDouble extends VParlayStatMeta {
   rule: string;
   picks: VParlayPick[];
   rate: number;
+  rate_fused?: number | null;
   rule_rate: number;
   narrow_rate: number;
   min_odds: number;
@@ -1362,6 +1381,10 @@ export interface VParlayPoolDouble extends VParlayStatMeta {
   score?: string | null;
   actual?: string | null;
   hhad?: string | null;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
+  ai_adjust?: number;
+  ai_note?: string | null;
   selected_A: boolean;
   hit: boolean | null;
 }
@@ -1369,9 +1392,20 @@ export interface VParlayResponse {
   date: string;
   mode: "open";
   model_n: number;
+  ai_covered: number;
   computed: boolean;
-  rules: { min_n: number; fav_min: number; roi_A: number; roi_B: number; window_days: number; low_leagues: string[]; big5: string[] };
-  plans: { A: VParlayPlanA | null; B: VParlayPlanB | null };
+  rules: {
+    min_n: number;
+    fav_min: number;
+    roi_A: number;
+    roi_B: number;
+    roi_C: number;
+    window_days: number;
+    low_leagues: string[];
+    big5: string[];
+    ai_adjust: Record<string, number>;
+  };
+  plans: { A: VParlayPlanA | null; B: VParlayPlanB | null; C: VParlayPlanC | null };
   pools: { singles: VParlayPoolSingle[]; doubles: VParlayPoolDouble[] };
   message: string | null;
 }
@@ -1387,6 +1421,8 @@ export interface VParlayHistSingleLeg {
   option: string;
   odds: number;
   hit?: boolean | null;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
 }
 export interface VParlayHistDoubleLeg {
   match_num: string | null;
@@ -1395,6 +1431,8 @@ export interface VParlayHistDoubleLeg {
   league: string | null;
   rule: string;
   min_odds: number;
+  ai_pick?: string | null;
+  ai_status?: AiFusionStatus | null;
 }
 export interface VParlayHistA {
   parlay_odds: number;
@@ -1412,10 +1450,12 @@ export interface VParlayHistB {
   leg1: VParlayHistSingleLeg;
   leg2: VParlayHistSingleLeg;
 }
+export type VParlayHistC = VParlayHistB;
 export interface VParlayHistoryItem {
   date: string;
   A: VParlayHistA | null;
   B: VParlayHistB | null;
+  C: VParlayHistC | null;
 }
 export interface VParlayHistSummary {
   days: number;
@@ -1430,7 +1470,7 @@ export interface VParlayHistoryResponse {
   days: number;
   window_days: number;
   count: number;
-  summary: { A: VParlayHistSummary; B: VParlayHistSummary };
+  summary: { A: VParlayHistSummary; B: VParlayHistSummary; C: VParlayHistSummary };
   items: VParlayHistoryItem[];
 }
 export const getValueAnalysisParlayHistory = (params?: { days?: number; window_days?: number }) =>

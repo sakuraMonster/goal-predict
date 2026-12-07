@@ -813,19 +813,38 @@ async def prediction_label_matches(
 
 
 # ===========================================================================
-# 串关方案（固化规则）
+# 串关方案（规则 + AI 诊断融合）
 #   初盘提取 → 收窄单选(原始收窄命中率) / 双选原样(原始规则命中率)
+#   AI 诊断融合：AI 组合与提取一致/收窄加分、部分分歧/方向冲突降权；
+#                单选方向被 AI 覆盖的场次优先，冲突场次优先排除（候选不足回退）
 #   排除高热门(竞彩最低赔<1.60) → 第三档(日职/日乙/韩K)严格次选 → 两腿不同联赛
 #   → 五大优先 → 同率时主导赔率更低(隐含概率更高)优先
 #   方案A：1单选+1双选(2注) ROI≥2.0（串≥4.0）；方案B：2单选(1注) ROI≥3.5（串≥3.5）
+#   方案C：2单选(1注) ROI≥2.0，仅取 AI 覆盖单选方向的场次（AI 共识）
 # ===========================================================================
 _PL_MIN_N = 12
 _PL_FAV = 1.60
 _PL_ROI_A = 2.0
 _PL_ROI_B = 3.5
+_PL_ROI_C = 2.0
 _PL_LOW = ("日职", "日乙", "韩K")
 _PL_BIG5 = ("英超", "西甲", "意甲", "德甲", "法甲")
 _PL_CN = {"home": "主", "draw": "平", "away": "客"}
+
+# AI 诊断组合 → (market, outcome)；按最长优先扫描，避免把「让平」拆成「让+平」
+_PL_AI_TOKENS = ("让胜", "让平", "让负", "胜", "平", "负")
+_PL_AI_KEY = {
+    "让胜": ("hhad", "home"), "让平": ("hhad", "draw"), "让负": ("hhad", "away"),
+    "胜": ("had", "home"), "平": ("had", "draw"), "负": ("had", "away"),
+}
+# 融合调权：inside=AI在提取范围内进一步收窄（最强确认）；outside=部分分歧；conflict=方向相反
+_PL_AI_ADJ = {"exact": 0.02, "inside": 0.06, "outside": -0.08, "conflict": -0.25}
+_PL_AI_NOTE = {
+    "exact": "AI与提取一致",
+    "inside": "AI收窄（提取子集）",
+    "outside": "AI部分分歧",
+    "conflict": "AI与提取冲突",
+}
 
 
 def _pl_f(x):
@@ -853,6 +872,58 @@ def _pl_pick_hit(pick: dict, diff: int, line) -> bool | None:
     adj = diff + float(line)
     act = "home" if adj > 0 else ("draw" if adj == 0 else "away")
     return act == pick.get("outcome")
+
+
+def _pl_ai_keys(ai_pick: str | None) -> list[tuple[str, str]] | None:
+    """AI 诊断组合文本（如「让平+让负」）→ [(market, outcome), ...]。"""
+    if not ai_pick:
+        return None
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(ai_pick):
+        for t in _PL_AI_TOKENS:
+            if ai_pick.startswith(t, i):
+                k = _PL_AI_KEY[t]
+                if k not in out:
+                    out.append(k)
+                i += len(t)
+                break
+        else:
+            i += 1
+    return out or None
+
+
+def _pl_ai_info(lg, m) -> dict:
+    """AI 诊断与规则提取的融合信息：一致度、是否覆盖单选方向、融合调权。"""
+    ai_pick = lg.get("ai_pick")
+    ai_keys = _pl_ai_keys(ai_pick)
+    if not ai_keys:
+        return {"ai_pick": None, "ai_status": None, "ai_single": None,
+                "ai_cover": None, "ai_adjust": 0.0, "ai_note": None}
+    leg_keys = set(lg["keys"])
+    ai_set = set(ai_keys)
+    if ai_set == leg_keys:
+        status = "exact"
+    elif ai_set < leg_keys:
+        status = "inside"
+    elif ai_set & leg_keys:
+        status = "outside"
+    else:
+        status = "conflict"
+    dom = (m or {}).get("dom")
+    covered = [k for k in ai_keys if k in leg_keys]
+    # AI 只给出 1 项且在提取范围内 → 直接作为更细的单选
+    ai_single = covered[0] if (len(ai_keys) == 1 and covered) else None
+    cover = bool(ai_single) or (dom in ai_set)
+    adjust = _PL_AI_ADJ.get(status, 0.0)
+    if status == "outside" and cover:
+        adjust = -0.02
+    return {"ai_pick": ai_pick, "ai_status": status, "ai_single": ai_single,
+            "ai_cover": cover, "ai_adjust": adjust, "ai_note": _PL_AI_NOTE.get(status)}
+
+
+def _pl_fused_rate(rate: float, adjust: float) -> float:
+    return round(max(0.0, min(1.0, rate + adjust)), 4)
 
 
 def _pl_extract(analysis: dict):
@@ -893,6 +964,25 @@ def _pl_line_sq():
         .correlate(Match)
         .scalar_subquery()
     )
+
+
+async def _pl_ai_map(db, match_ids: list[int]) -> dict[int, str | None]:
+    """当前模型/提示词版本下，每场的 AI 诊断组合（无诊断则不返回）。
+
+    ai_diagnoses 本身是缓存小表（按需生成），直接按版本取全量后再按需过滤，
+    避免历史接口传入上千个 match_id 时触发 IN 参数上限。
+    """
+    if not match_ids:
+        return {}
+    wanted = set(match_ids)
+    rows = (await db.execute(
+        select(AiDiagnosis.match_id, AiDiagnosis.pick).where(
+            AiDiagnosis.model == ai_llm_config()["model"],
+            AiDiagnosis.prompt_version == AI_PROMPT_VERSION,
+            AiDiagnosis.pick.is_not(None),
+        )
+    )).all()
+    return {int(mid): pick for mid, pick in rows if int(mid) in wanted}
 
 
 async def _pl_build_model(db, before_day, window_days: int = 180):
@@ -956,8 +1046,10 @@ async def _pl_day_legs(db, start_ts, end_ts):
         .where(Match.kickoff_time >= start_ts, Match.kickoff_time < end_ts)
         .order_by(Match.kickoff_time.asc(), Match.id.asc())
     )
+    rows = res.all()
+    ai_map = await _pl_ai_map(db, [int(m.id) for m, *_ in rows])
     legs = []
-    for m, hname, aname, lname, a, line in res.all():
+    for m, hname, aname, lname, a, line in rows:
         lg = _pl_extract(a)
         if not lg:
             continue
@@ -989,6 +1081,7 @@ async def _pl_day_legs(db, start_ts, end_ts):
             "hits": hits, "any": any_hit, "fav": lg["fav"], "n": lg["n"],
             "pref": _pl_pref(league),
             "deep_hhad": lg.get("mode") == "hhad_only",
+            "ai_pick": ai_map.get(int(m.id)),
         })
     return legs
 
@@ -1003,7 +1096,13 @@ def _pl_single_of(lg, model):
     return None
 
 
-def _pl_pick(legs, model, need_double, target_roi):
+def _pl_pick(legs, model, need_double, target_roi, ai_only=False):
+    """规则模型 + AI 诊断融合出单。
+
+    - 单选：优先采用 AI 收窄出的单选项，否则用规则主导项；
+    - 融合调权：AI 与提取一致/收窄加分，部分分歧/冲突减分；
+    - ai_only=True 时只保留 AI 覆盖单选方向的腿（方案C：AI 共识）。
+    """
     singles, doubles = [], []
     for lg in legs:
         m = model.get(lg["label"])
@@ -1012,13 +1111,31 @@ def _pl_pick(legs, model, need_double, target_roi):
         if lg["fav"] is not None and lg["fav"] < _PL_FAV:
             continue
         deep = bool(lg.get("deep_hhad"))
+        info = _pl_ai_info(lg, m)
         s = _pl_single_of(lg, model)
+        if info["ai_single"]:
+            for k, o, h in zip(lg["keys"], lg["odds"], lg["hits"]):
+                if k == info["ai_single"]:
+                    s = (k, o, h)
+                    break
         if s:
-            singles.append({"leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
-                            "rate": m["dom_raw"], "pref": lg["pref"], "deep": deep})
-        if lg["n"] == 2:
-            doubles.append({"leg": lg, "rate": m["any_raw"],
-                            "minodds": min(lg["odds"]), "pref": lg["pref"], "deep": deep})
+            rate = (m.get("pk") or {}).get(s[0], 0) / max(1, m["n"])
+            if not (ai_only and not info["ai_cover"]):
+                singles.append({
+                    "leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
+                    "rate": rate, "rate_fused": _pl_fused_rate(rate, info["ai_adjust"]),
+                    "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
+                    "ai_cover": info["ai_cover"], "ai_adjust": info["ai_adjust"],
+                    "pref": lg["pref"], "deep": deep,
+                })
+        if lg["n"] == 2 and not ai_only:
+            doubles.append({
+                "leg": lg, "rate": m["any_raw"],
+                "rate_fused": _pl_fused_rate(m["any_raw"], info["ai_adjust"]),
+                "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
+                "ai_adjust": info["ai_adjust"],
+                "minodds": min(lg["odds"]), "pref": lg["pref"], "deep": deep,
+            })
 
     def _solve(ss, dd):
         best = None
@@ -1026,13 +1143,17 @@ def _pl_pick(legs, model, need_double, target_roi):
             feas = [(s, d) for s in ss for d in dd
                     if s["leg"]["match_id"] != d["leg"]["match_id"]
                     and s["odds"] * d["minodds"] >= target_roi * 2]
+            # AI 与规则提取方向冲突的场次先排除；不足时再放开
+            nocf = [x for x in feas if x[0]["ai_status"] != "conflict" and x[1]["ai_status"] != "conflict"]
+            feas = nocf or feas
             nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
             feas = nonlow or feas
             diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
             use = diff or feas
             for s, d in use:
-                sc = (round(s["rate"], 4), s["pref"], -round(s["odds"], 4),
-                      round(d["rate"], 4), d["pref"], -round(d["minodds"], 4))
+                sc = (round(s["rate_fused"], 4), round(s["rate"], 4), s["pref"],
+                      -round(s["odds"], 4), round(d["rate_fused"], 4), round(d["rate"], 4),
+                      d["pref"], -round(d["minodds"], 4))
                 if best is None or sc > best[0]:
                     best = (sc, s, d)
         else:
@@ -1042,13 +1163,17 @@ def _pl_pick(legs, model, need_double, target_roi):
                     a, b = ss[i], ss[j]
                     if a["leg"]["match_id"] != b["leg"]["match_id"] and a["odds"] * b["odds"] >= target_roi:
                         feas.append((a, b))
+            # AI 未覆盖该单选方向（或与提取冲突）的场次先排除；不足时再放开
+            nocf = [x for x in feas if x[0]["ai_cover"] is not False and x[1]["ai_cover"] is not False]
+            feas = nocf or feas
             nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
             feas = nonlow or feas
             diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
             use = diff or feas
             for a, b in use:
-                hi, lo = (a, b) if a["rate"] >= b["rate"] else (b, a)
-                sc = (round(lo["rate"], 4), round(hi["rate"], 4),
+                hi, lo = (a, b) if a["rate_fused"] >= b["rate_fused"] else (b, a)
+                sc = (round(lo["rate_fused"], 4), round(hi["rate_fused"], 4),
+                      round(lo["rate"], 4), round(hi["rate"], 4),
                       hi["pref"] + lo["pref"], -round(hi["odds"], 4), -round(lo["odds"], 4))
                 if best is None or sc > best[0]:
                     best = (sc, a, b)
@@ -1076,6 +1201,7 @@ def _pl_meta(m):
 
 def _pl_leg_out(lg, model):
     m = model.get(lg["label"]) or {}
+    info = _pl_ai_info(lg, m)
     return {
         "match_id": lg["match_id"], "match_num": lg["match_num"], "league": lg["league"],
         "home": lg["home"], "away": lg["away"], "kickoff": lg["kickoff"], "score": lg["score"],
@@ -1086,6 +1212,8 @@ def _pl_leg_out(lg, model):
         "picks": [{"market": k[0], "outcome": k[1],
                    "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
                    "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
+        "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
+        "ai_note": info["ai_note"], "ai_cover": info["ai_cover"],
         "hit": lg["any"],
     }
 
@@ -1109,12 +1237,24 @@ async def value_analysis_parlay(
 
     model, model_n = await _pl_build_model(db, day, window_days)
     legs = await _pl_day_legs(db, start_ts, end_ts)
+    ai_covered = sum(1 for lg in legs if lg.get("ai_pick"))
 
-    plans = {"A": None, "B": None}
+    plans = {"A": None, "B": None, "C": None}
     pools = {"singles": [], "doubles": []}
     if legs:
         bA, singles, doubles = _pl_pick(legs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(legs, model, False, _PL_ROI_B)
+        bC, _, _ = _pl_pick(legs, model, False, _PL_ROI_C, ai_only=True)
+
+        def _soleg(x):
+            lg = x["leg"]
+            return {**_pl_leg_out(lg, model), "hit": x["hit"], "single": {
+                "market": x["key"][0], "outcome": x["key"][1],
+                "label": ("胜平负·" if x["key"][0] == "had" else "让球·") + _PL_CN.get(x["key"][1], x["key"][1]),
+                "odds": x["odds"], "hit": x["hit"], "rate": x["rate"],
+                "rate_fused": x.get("rate_fused"), "ai_cover": x.get("ai_cover"),
+                "ai_adjust": x.get("ai_adjust"), "ai_pick": x.get("ai_pick"),
+                "ai_status": x.get("ai_status")}}
 
         if bA:
             _, s, d = bA
@@ -1125,10 +1265,7 @@ async def value_analysis_parlay(
             plans["A"] = {
                 "target_roi": _PL_ROI_A, "tickets": 2, "parlay_odds": round(parlay, 3),
                 "hit_roi": round(parlay / 2, 3),
-                "single": {**_pl_leg_out(sl, model), "hit": s["hit"], "single": {
-                    "market": s["key"][0], "outcome": s["key"][1],
-                    "label": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
-                    "odds": s["odds"], "hit": s["hit"], "rate": s["rate"]}},
+                "single": _soleg(s),
                 "double": _pl_leg_out(dl, model),
                 "hit": hit,
                 "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3) if hit is not None else None,
@@ -1137,21 +1274,26 @@ async def value_analysis_parlay(
             _, a, b = bB
             parlay = a["odds"] * b["odds"]
             hit = (bool(a["hit"]) and bool(b["hit"])) if (a["hit"] is not None and b["hit"] is not None) else None
-            def _soleg(x):
-                lg = x["leg"]
-                return {**_pl_leg_out(lg, model), "hit": x["hit"], "single": {
-                    "market": x["key"][0], "outcome": x["key"][1],
-                    "label": ("胜平负·" if x["key"][0] == "had" else "让球·") + _PL_CN.get(x["key"][1], x["key"][1]),
-                    "odds": x["odds"], "hit": x["hit"], "rate": x["rate"]}}
             plans["B"] = {
                 "target_roi": _PL_ROI_B, "tickets": 1, "parlay_odds": round(parlay, 3),
                 "hit_roi": round(parlay, 3), "leg1": _soleg(a), "leg2": _soleg(b),
                 "hit": hit, "payout": round(parlay, 3) if hit else (0.0 if hit is not None else None),
             }
+        if bC:
+            _, a, b = bC
+            parlay = a["odds"] * b["odds"]
+            hit = (bool(a["hit"]) and bool(b["hit"])) if (a["hit"] is not None and b["hit"] is not None) else None
+            plans["C"] = {
+                "target_roi": _PL_ROI_C, "tickets": 1, "parlay_odds": round(parlay, 3),
+                "hit_roi": round(parlay, 3), "leg1": _soleg(a), "leg2": _soleg(b),
+                "hit": hit, "payout": round(parlay, 3) if hit else (0.0 if hit is not None else None),
+                "ai_consensus": True,
+            }
 
         a_sel = plans["A"]["single"]["match_id"] if plans["A"] else None
         a_dbl = plans["A"]["double"]["match_id"] if plans["A"] else None
         b_sel = {plans["B"]["leg1"]["match_id"], plans["B"]["leg2"]["match_id"]} if plans["B"] else set()
+        c_sel = {plans["C"]["leg1"]["match_id"], plans["C"]["leg2"]["match_id"]} if plans["C"] else set()
         a_single_odds = bA[1]["odds"] if bA else None
 
         def _s_item(s):
@@ -1162,6 +1304,10 @@ async def value_analysis_parlay(
                 "home": lg["home"], "away": lg["away"], "rule": lg["label"],
                 "option": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
                 "odds": s["odds"], "rate": round(s["rate"], 4),
+                "rate_fused": s.get("rate_fused"),
+                "ai_pick": s.get("ai_pick"), "ai_status": s.get("ai_status"),
+                "ai_cover": s.get("ai_cover"), "ai_adjust": s.get("ai_adjust"),
+                "ai_note": _PL_AI_NOTE.get(s.get("ai_status")) if s.get("ai_status") else None,
                 "rule_rate": round(m.get("any_raw", 0), 4), "narrow_rate": round(m.get("dom_raw", 0), 4),
                 "picks": [{"market": k[0], "outcome": k[1],
                            "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
@@ -1170,6 +1316,7 @@ async def value_analysis_parlay(
                 "deep": bool(s.get("deep")),
                 "score": lg.get("score"), "actual": lg.get("actual"), "hhad": lg.get("hhad"),
                 "selected_A": lg["match_id"] == a_sel, "selected_B": lg["match_id"] in b_sel,
+                "selected_C": lg["match_id"] in c_sel,
                 "hit": s["hit"],
             }
 
@@ -1184,6 +1331,10 @@ async def value_analysis_parlay(
                            "label": ("胜平负·" if k[0] == "had" else "让球·") + _PL_CN.get(k[1], k[1]),
                            "odds": o} for k, o in zip(lg["keys"], lg["odds"])],
                 "rate": round(d["rate"], 4),
+                "rate_fused": d.get("rate_fused"),
+                "ai_pick": d.get("ai_pick"), "ai_status": d.get("ai_status"),
+                "ai_adjust": d.get("ai_adjust"),
+                "ai_note": _PL_AI_NOTE.get(d.get("ai_status")) if d.get("ai_status") else None,
                 "rule_rate": round(m.get("any_raw", 0), 4),
                 "narrow_rate": round(m.get("dom_raw", 0), 4),
                 **_pl_meta(m), "min_odds": d["minodds"], "pref": d["pref"],
@@ -1193,9 +1344,10 @@ async def value_analysis_parlay(
             }
 
         s_items = sorted((_s_item(s) for s in singles),
-                         key=lambda x: (x["deep"], -round(x["rate"], 4), -x["pref"], x["odds"]))
+                         key=lambda x: (x["deep"], -(x["rate_fused"] if x["rate_fused"] is not None else x["rate"]),
+                                        -round(x["rate"], 4), -x["pref"], x["odds"]))
         s_top = list(s_items[:5])
-        for mid in ({a_sel} | b_sel):
+        for mid in ({a_sel} | b_sel | c_sel):
             if mid and all(x["match_id"] != mid for x in s_top):
                 cand = next((x for x in s_items if x["match_id"] == mid), None)
                 if cand:
@@ -1205,6 +1357,7 @@ async def value_analysis_parlay(
         d_items = sorted(
             (_d_item(d) for d in doubles),
             key=lambda x: (0 if x["feasible_A"] else 1, x["deep"],
+                           -(x["rate_fused"] if x["rate_fused"] is not None else x["rate"]),
                            -round(x["rate"], 4), -x["pref"], x["min_odds"]),
         )
         d_top = list(d_items[:5])
@@ -1218,11 +1371,14 @@ async def value_analysis_parlay(
         "date": day.isoformat(),
         "mode": "open",
         "model_n": model_n,
+        "ai_covered": ai_covered,
         "computed": len(legs) > 0,
         "rules": {
             "min_n": _PL_MIN_N, "fav_min": _PL_FAV,
-            "roi_A": _PL_ROI_A, "roi_B": _PL_ROI_B, "window_days": window_days,
+            "roi_A": _PL_ROI_A, "roi_B": _PL_ROI_B, "roi_C": _PL_ROI_C,
+            "window_days": window_days,
             "low_leagues": list(_PL_LOW), "big5": list(_PL_BIG5),
+            "ai_adjust": dict(_PL_AI_ADJ),
         },
         "plans": plans,
         "pools": pools,
@@ -1251,8 +1407,10 @@ async def _pl_legs_range(db, start_day, end_day):
         )
         .order_by(ValueAnalysisSnapshot.matchday_date.asc(), Match.id.asc())
     )
+    rows = res.all()
+    ai_map = await _pl_ai_map(db, [int(m.id) for _, m, *_ in rows])
     legs = []
-    for md, m, hname, aname, lname, a, line in res.all():
+    for md, m, hname, aname, lname, a, line in rows:
         lg = _pl_extract(a)
         if not lg:
             continue
@@ -1269,6 +1427,7 @@ async def _pl_legs_range(db, start_day, end_day):
             "score": f"{m.home_score}-{m.away_score}",
             "label": lg["label"], "keys": lg["keys"], "odds": lg["odds"],
             "hits": hits, "any": any(hits), "fav": lg["fav"], "n": lg["n"], "pref": _pl_pref(league),
+            "ai_pick": ai_map.get(int(m.id)),
         })
     return legs
 
@@ -1288,12 +1447,27 @@ def _pl_model_from(legs):
         n = e["n"]
         dom = max(e["pk"], key=lambda k: e["pk"][k]) if e["pk"] else None
         dh = e["pk"][dom] if dom else 0
-        model[lb] = {"n": n, "any_raw": e["any"] / n, "dom": dom, "dom_raw": dh / n}
+        model[lb] = {"n": n, "any_raw": e["any"] / n, "dom": dom, "dom_raw": dh / n,
+                     "pk": dict(e["pk"])}
     return model
 
 
-def _pl_hist_row(ds, bA, bB):
-    row = {"date": ds, "A": None, "B": None}
+def _pl_hist_row(ds, bA, bB, bC=None):
+    row = {"date": ds, "A": None, "B": None, "C": None}
+
+    def _hleg(x, with_hit=False):
+        lg = x["leg"]
+        d = {
+            "match_num": lg["match_num"], "home": lg["home"], "away": lg["away"], "league": lg["league"],
+            "rule": lg["label"],
+            "option": ("胜平负·" if x["key"][0] == "had" else "让球·") + _PL_CN.get(x["key"][1], x["key"][1]),
+            "odds": x["odds"], "ai_pick": x.get("ai_pick"),
+            "ai_status": x.get("ai_status"),
+        }
+        if with_hit:
+            d["hit"] = x["hit"]
+        return d
+
     if bA:
         _, s, d = bA
         sl, dl = s["leg"], d["leg"]
@@ -1303,26 +1477,29 @@ def _pl_hist_row(ds, bA, bB):
         row["A"] = {
             "parlay_odds": round(parlay, 3), "hit_roi": round(parlay / 2, 3),
             "hit": hit, "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3),
-            "single": {"match_num": sl["match_num"], "home": sl["home"], "away": sl["away"], "league": sl["league"],
-                       "rule": sl["label"], "option": ("胜平负·" if s["key"][0] == "had" else "让球·") + _PL_CN.get(s["key"][1], s["key"][1]),
-                       "odds": s["odds"]},
+            "single": _hleg(s),
             "double": {"match_num": dl["match_num"], "home": dl["home"], "away": dl["away"], "league": dl["league"],
-                       "rule": dl["label"], "min_odds": d["minodds"]},
+                       "rule": dl["label"], "min_odds": d["minodds"],
+                       "ai_pick": d.get("ai_pick"), "ai_status": d.get("ai_status")},
         }
     if bB:
         _, a, b = bB
-        la, lb_ = a["leg"], b["leg"]
         parlay = a["odds"] * b["odds"]
         hit = bool(a["hit"]) and bool(b["hit"])
         row["B"] = {
             "parlay_odds": round(parlay, 3), "hit_roi": round(parlay, 3),
             "hit": hit, "payout": round(parlay, 3) if hit else 0.0,
-            "leg1": {"match_num": la["match_num"], "home": la["home"], "away": la["away"], "league": la["league"],
-                     "rule": la["label"], "option": ("胜平负·" if a["key"][0] == "had" else "让球·") + _PL_CN.get(a["key"][1], a["key"][1]),
-                     "odds": a["odds"], "hit": a["hit"]},
-            "leg2": {"match_num": lb_["match_num"], "home": lb_["home"], "away": lb_["away"], "league": lb_["league"],
-                     "rule": lb_["label"], "option": ("胜平负·" if b["key"][0] == "had" else "让球·") + _PL_CN.get(b["key"][1], b["key"][1]),
-                     "odds": b["odds"], "hit": b["hit"]},
+            "leg1": _hleg(a, with_hit=True), "leg2": _hleg(b, with_hit=True),
+        }
+    if bC:
+        _, a, b = bC
+        parlay = a["odds"] * b["odds"]
+        hit = bool(a["hit"]) and bool(b["hit"])
+        row["C"] = {
+            "parlay_odds": round(parlay, 3), "hit_roi": round(parlay, 3),
+            "hit": hit, "payout": round(parlay, 3) if hit else 0.0,
+            "leg1": _hleg(a, with_hit=True), "leg2": _hleg(b, with_hit=True),
+            "ai_consensus": True,
         }
     return row
 
@@ -1355,7 +1532,8 @@ async def value_analysis_parlay_history(
         daylegs = by_day[ds]
         bA, _, _ = _pl_pick(daylegs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_B)
-        items.append(_pl_hist_row(ds, bA, bB))
+        bC, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_C, ai_only=True)
+        items.append(_pl_hist_row(ds, bA, bB, bC))
     def _summ(key, tickets):
         d_ = h_ = 0
         to = po = 0.0
@@ -1376,6 +1554,6 @@ async def value_analysis_parlay_history(
 
     return {
         "days": days, "window_days": window_days, "count": len(items),
-        "summary": {"A": _summ("A", 2), "B": _summ("B", 1)},
+        "summary": {"A": _summ("A", 2), "B": _summ("B", 1), "C": _summ("C", 1)},
         "items": items,
     }

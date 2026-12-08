@@ -1321,7 +1321,9 @@ export interface VParlayPlanB {
   hit: boolean | null;
   payout: number | null;
 }
-export type VParlayPlanC = VParlayPlanA;
+export interface VParlayPlanC extends VParlayPlanA {
+  scenario?: "S0" | "S1";
+}
 export interface VParlayDistItem {
   option: string;
   count: number;
@@ -1402,6 +1404,9 @@ export interface VParlayResponse {
     roi_C: number;
     c_max_odds: number;
     c_min_rate: number;
+    roi_C1: number;
+    c1_max_odds: number;
+    c1_min_rate: number;
     window_days: number;
     low_leagues: string[];
     big5: string[];
@@ -1452,7 +1457,9 @@ export interface VParlayHistB {
   leg1: VParlayHistSingleLeg;
   leg2: VParlayHistSingleLeg;
 }
-export type VParlayHistC = VParlayHistA;
+export interface VParlayHistC extends VParlayHistA {
+  scenario?: "S0" | "S1";
+}
 export interface VParlayHistoryItem {
   date: string;
   A: VParlayHistA | null;

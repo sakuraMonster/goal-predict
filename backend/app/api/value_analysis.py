@@ -820,9 +820,9 @@ async def prediction_label_matches(
 #   排除高热门(竞彩最低赔<1.60) → 第三档(日职/日乙/韩K)严格次选 → 两腿不同联赛
 #   → 五大优先 → 同率时主导赔率更低(隐含概率更高)优先
 #   方案A：1单选+1双选(2注) ROI≥2.0（串≥4.0）；方案B：2单选(1注) ROI≥3.5（串≥3.5）
-#   方案C：高置信单选+双选(2注) ROI≥2.0（串≥4.0）——
-#           单选 = AI 逻辑确认（让球极端项/胜平负市场首选）+ 规则命中率≥65% + 赔率≤2.5，
-#           双选复用方案A；没候选就不出单，用覆盖换命中。
+#   方案C：高置信单选+双选(2注)，S0→S1 梯度（仍需 AI 诊断）：
+#     S0 严格：单选规则命中率≥65%、赔率≤2.5、串≥4.0；
+#     S1 扩展：命中率≥60%、赔率≤2.8、串≥3.5（S0 无单时才启用）。
 # ===========================================================================
 _PL_MIN_N = 12
 _PL_FAV = 1.60
@@ -831,6 +831,9 @@ _PL_ROI_B = 3.5
 _PL_ROI_C = 2.0
 _PL_C_MAX_ODDS = 2.5
 _PL_C_MIN_RATE = 0.65
+_PL_ROI_C1 = 1.75
+_PL_C1_MAX_ODDS = 2.8
+_PL_C1_MIN_RATE = 0.60
 _PL_LOW = ("日职", "日乙", "韩K")
 _PL_BIG5 = ("英超", "西甲", "意甲", "德甲", "法甲")
 _PL_CN = {"home": "主", "draw": "平", "away": "客"}
@@ -1295,6 +1298,17 @@ def _pl_pick_c(legs, model, doubles, target_roi=_PL_ROI_C,
     return best, singles
 
 
+def _pl_pick_c_ladder(legs, model, doubles):
+    """方案C S0→S1 梯度：先严格档，不出单再放宽一档。返回 (best, scenario)。"""
+    plan, _ = _pl_pick_c(legs, model, doubles, _PL_ROI_C, _PL_C_MAX_ODDS, _PL_C_MIN_RATE)
+    if plan:
+        return plan, "S0"
+    plan, _ = _pl_pick_c(legs, model, doubles, _PL_ROI_C1, _PL_C1_MAX_ODDS, _PL_C1_MIN_RATE)
+    if plan:
+        return plan, "S1"
+    return None, None
+
+
 def _pl_meta(m):
     """规则统计元数据：样本量、命中选项分布、实际胜平负/让球分布。"""
     n = (m or {}).get("n") or 0
@@ -1352,7 +1366,7 @@ async def value_analysis_parlay(
     if legs:
         bA, singles, doubles = _pl_pick(legs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(legs, model, False, _PL_ROI_B)
-        bC, _ = _pl_pick_c(legs, model, doubles)
+        bC, c_scenario = _pl_pick_c_ladder(legs, model, doubles)
 
         def _soleg(x):
             lg = x["leg"]
@@ -1394,7 +1408,9 @@ async def value_analysis_parlay(
             dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
             hit = (bool(s["hit"]) and dl["any"]) if (s["hit"] is not None and dl["any"] is not None) else None
             plans["C"] = {
-                "target_roi": _PL_ROI_C, "tickets": 2, "parlay_odds": round(parlay, 3),
+                "scenario": c_scenario,
+                "target_roi": _PL_ROI_C if c_scenario == "S0" else _PL_ROI_C1,
+                "tickets": 2, "parlay_odds": round(parlay, 3),
                 "hit_roi": round(parlay / 2, 3),
                 "single": _soleg(s),
                 "double": _pl_leg_out(dl, model),
@@ -1490,6 +1506,7 @@ async def value_analysis_parlay(
             "min_n": _PL_MIN_N, "fav_min": _PL_FAV,
             "roi_A": _PL_ROI_A, "roi_B": _PL_ROI_B, "roi_C": _PL_ROI_C,
             "c_max_odds": _PL_C_MAX_ODDS, "c_min_rate": _PL_C_MIN_RATE,
+            "roi_C1": _PL_ROI_C1, "c1_max_odds": _PL_C1_MAX_ODDS, "c1_min_rate": _PL_C1_MIN_RATE,
             "window_days": window_days,
             "low_leagues": list(_PL_LOW), "big5": list(_PL_BIG5),
             "ai_adjust": dict(_PL_AI_ADJ),
@@ -1572,7 +1589,7 @@ def _pl_model_from(legs):
     return model
 
 
-def _pl_hist_row(ds, bA, bB, bC=None):
+def _pl_hist_row(ds, bA, bB, bC=None, c_scenario=None):
     row = {"date": ds, "A": None, "B": None, "C": None}
 
     def _hleg(x, with_hit=False):
@@ -1618,6 +1635,7 @@ def _pl_hist_row(ds, bA, bB, bC=None):
         dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
         hit = bool(s["hit"]) and dl["any"]
         row["C"] = {
+            "scenario": c_scenario,
             "parlay_odds": round(parlay, 3), "hit_roi": round(parlay / 2, 3),
             "hit": hit, "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3),
             "single": _hleg(s),
@@ -1656,8 +1674,8 @@ async def value_analysis_parlay_history(
         daylegs = by_day[ds]
         bA, _, doubles = _pl_pick(daylegs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_B)
-        bC, _ = _pl_pick_c(daylegs, model, doubles)
-        items.append(_pl_hist_row(ds, bA, bB, bC))
+        bC, c_scenario = _pl_pick_c_ladder(daylegs, model, doubles)
+        items.append(_pl_hist_row(ds, bA, bB, bC, c_scenario))
     def _summ(key, tickets):
         d_ = h_ = 0
         to = po = 0.0

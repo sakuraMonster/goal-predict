@@ -820,13 +820,17 @@ async def prediction_label_matches(
 #   排除高热门(竞彩最低赔<1.60) → 第三档(日职/日乙/韩K)严格次选 → 两腿不同联赛
 #   → 五大优先 → 同率时主导赔率更低(隐含概率更高)优先
 #   方案A：1单选+1双选(2注) ROI≥2.0（串≥4.0）；方案B：2单选(1注) ROI≥3.5（串≥3.5）
-#   方案C：2单选(1注) ROI≥2.0，仅取 AI 覆盖单选方向的场次（AI 共识）
+#   方案C：高置信单选+双选(2注) ROI≥2.0（串≥4.0）——
+#           单选 = AI 逻辑确认（让球极端项/胜平负市场首选）+ 规则命中率≥65% + 赔率≤2.5，
+#           双选复用方案A；没候选就不出单，用覆盖换命中。
 # ===========================================================================
 _PL_MIN_N = 12
 _PL_FAV = 1.60
 _PL_ROI_A = 2.0
 _PL_ROI_B = 3.5
 _PL_ROI_C = 2.0
+_PL_C_MAX_ODDS = 2.5
+_PL_C_MIN_RATE = 0.65
 _PL_LOW = ("日职", "日乙", "韩K")
 _PL_BIG5 = ("英超", "西甲", "意甲", "德甲", "法甲")
 _PL_CN = {"home": "主", "draw": "平", "away": "客"}
@@ -952,7 +956,10 @@ def _pl_extract(analysis: dict):
         hv = [x for x in (hh.get("home"), hh.get("draw"), hh.get("away")) if x]
     return {"label": pred.get("label") or "未知", "mode": pred.get("mode"),
             "keys": keys, "odds": odds,
-            "n": len(picks), "fav": min(hv) if hv else None}
+            "n": len(picks), "fav": min(hv) if hv else None,
+            # 全盘口三向赔率：方案C 可能落到预测提取之外的 AI 极端项
+            "had_odds": {k: v for k, v in had.items() if v and v > 1.0},
+            "hhad_odds": {k: v for k, v in hh.items() if v and v > 1.0}}
 
 
 def _pl_line_sq():
@@ -1082,6 +1089,7 @@ async def _pl_day_legs(db, start_ts, end_ts):
             "pref": _pl_pref(league),
             "deep_hhad": lg.get("mode") == "hhad_only",
             "ai_pick": ai_map.get(int(m.id)),
+            "had_odds": lg.get("had_odds"), "hhad_odds": lg.get("hhad_odds"),
         })
     return legs
 
@@ -1096,12 +1104,11 @@ def _pl_single_of(lg, model):
     return None
 
 
-def _pl_pick(legs, model, need_double, target_roi, ai_only=False):
-    """规则模型 + AI 诊断融合出单。
+def _pl_pick(legs, model, need_double, target_roi):
+    """规则模型 + AI 诊断融合出单（方案A/B）。
 
     - 单选：优先采用 AI 收窄出的单选项，否则用规则主导项；
-    - 融合调权：AI 与提取一致/收窄加分，部分分歧/冲突减分；
-    - ai_only=True 时只保留 AI 覆盖单选方向的腿（方案C：AI 共识）。
+    - 融合调权：AI 与提取一致/收窄加分，部分分歧/冲突减分。
     """
     singles, doubles = [], []
     for lg in legs:
@@ -1120,15 +1127,14 @@ def _pl_pick(legs, model, need_double, target_roi, ai_only=False):
                     break
         if s:
             rate = (m.get("pk") or {}).get(s[0], 0) / max(1, m["n"])
-            if not (ai_only and not info["ai_cover"]):
-                singles.append({
-                    "leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
-                    "rate": rate, "rate_fused": _pl_fused_rate(rate, info["ai_adjust"]),
-                    "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
-                    "ai_cover": info["ai_cover"], "ai_adjust": info["ai_adjust"],
-                    "pref": lg["pref"], "deep": deep,
-                })
-        if lg["n"] == 2 and not ai_only:
+            singles.append({
+                "leg": lg, "key": s[0], "odds": s[1], "hit": s[2],
+                "rate": rate, "rate_fused": _pl_fused_rate(rate, info["ai_adjust"]),
+                "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
+                "ai_cover": info["ai_cover"], "ai_adjust": info["ai_adjust"],
+                "pref": lg["pref"], "deep": deep,
+            })
+        if lg["n"] == 2:
             doubles.append({
                 "leg": lg, "rate": m["any_raw"],
                 "rate_fused": _pl_fused_rate(m["any_raw"], info["ai_adjust"]),
@@ -1185,6 +1191,108 @@ def _pl_pick(legs, model, need_double, target_roi, ai_only=False):
     if best is None:
         best = _solve(singles, doubles)
     return best, singles, doubles
+
+
+def _pl_leg_odds(lg, key):
+    """按选项取盘口赔率（可落在预测提取之外）。"""
+    src = lg.get("had_odds") if key[0] == "had" else lg.get("hhad_odds")
+    o = (src or {}).get(key[1])
+    return o if (o and o > 1.0) else None
+
+
+def _pl_leg_hit(lg, key):
+    act = lg.get("actual") if key[0] == "had" else lg.get("hhad")
+    return None if act is None else act == key[1]
+
+
+def _pl_c_single(lg, m):
+    """方案C 的逻辑单选（AI 确认档）。
+
+    - 让球口径：AI 组合为「让平 + 一个极端项」时取极端项，默认排除让平；
+      极端项允许落在预测提取之外（该场盘口有赔率即可）。
+    - 胜平负/混合口径：规则主导项必须在双选内赔率最低（市场首选）才入选。
+    - 混合盘口 / 深盘让球 / 纯极端双选（让胜+让负）不做单选。
+    """
+    ai_keys = _pl_ai_keys(lg.get("ai_pick"))
+    if not ai_keys or lg.get("deep_hhad"):
+        return None
+    keys = list(lg["keys"])
+    if len({k[0] for k in keys}) != 1:
+        return None
+    hhad = [k for k in ai_keys if k[0] == "hhad"]
+    if len(ai_keys) == 2 and len(hhad) == 2 and ("hhad", "draw") in hhad:
+        return next(k for k in hhad if k != ("hhad", "draw"))
+    dom = (m or {}).get("dom")
+    if dom not in keys:
+        return None
+    if keys.index(dom) != min(range(len(keys)), key=lambda i: lg["odds"][i]):
+        return None
+    return dom
+
+
+def _pl_pick_c(legs, model, doubles, target_roi=_PL_ROI_C,
+               max_odds=_PL_C_MAX_ODDS, min_rate=_PL_C_MIN_RATE):
+    """方案C：高置信单选 + 双选（2 注，单选赔率 × 双选最低赔 ≥ 4.0）。
+
+    单选来源同 AI 逻辑确认档，再叠加规则命中率门槛；双选复用方案A 的双选腿。
+    返回 (best, singles)。
+    """
+    singles = []
+    for lg in legs:
+        m = model.get(lg["label"])
+        if not m or m["n"] < _PL_MIN_N:
+            continue
+        if lg["fav"] is not None and lg["fav"] < _PL_FAV:
+            continue
+        key = _pl_c_single(lg, m)
+        if key is None:
+            continue
+        odds = _pl_leg_odds(lg, key)
+        if odds is None or (max_odds is not None and odds > max_odds):
+            continue
+        info = _pl_ai_info(lg, m)
+        rate = (m.get("pk") or {}).get(key, 0) / max(1, m["n"])
+        if rate <= 0:
+            # 提取之外的 AI 极端项没有历史占比，用市场隐含兜底
+            rate = 1.0 / odds
+        if rate < min_rate:
+            continue
+        singles.append({
+            "leg": lg, "key": key, "odds": odds, "hit": _pl_leg_hit(lg, key),
+            "rate": round(rate, 4), "rate_fused": round(rate, 4),
+            "ai_pick": info["ai_pick"], "ai_status": info["ai_status"],
+            "ai_cover": True, "ai_adjust": 0.0,
+            "pref": lg["pref"], "deep": False,
+        })
+
+    target = target_roi * 2  # 2 注，串关赔率需 ≥ 4.0
+
+    def _solve(dd):
+        feas = []
+        for s in singles:
+            for d in dd:
+                if s["leg"]["match_id"] == d["leg"]["match_id"]:
+                    continue
+                if s["odds"] * d["minodds"] >= target:
+                    feas.append((s, d))
+        if not feas:
+            return None
+        nonlow = [x for x in feas if x[0]["pref"] > 0 and x[1]["pref"] > 0]
+        feas = nonlow or feas
+        diff = [x for x in feas if x[0]["leg"]["league"] != x[1]["leg"]["league"]]
+        use = diff or feas
+        best = None
+        for s, d in use:
+            sc = (round(s["rate"], 4), round(d["rate_fused"], 4), s["pref"] + d["pref"],
+                  -round(s["odds"], 4))
+            if best is None or sc > best[0]:
+                best = (sc, s, d)
+        return best
+
+    best = _solve([d for d in doubles if not d["deep"]])
+    if best is None:
+        best = _solve(doubles)
+    return best, singles
 
 
 def _pl_meta(m):
@@ -1244,7 +1352,7 @@ async def value_analysis_parlay(
     if legs:
         bA, singles, doubles = _pl_pick(legs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(legs, model, False, _PL_ROI_B)
-        bC, _, _ = _pl_pick(legs, model, False, _PL_ROI_C, ai_only=True)
+        bC, _ = _pl_pick_c(legs, model, doubles)
 
         def _soleg(x):
             lg = x["leg"]
@@ -1280,20 +1388,25 @@ async def value_analysis_parlay(
                 "hit": hit, "payout": round(parlay, 3) if hit else (0.0 if hit is not None else None),
             }
         if bC:
-            _, a, b = bC
-            parlay = a["odds"] * b["odds"]
-            hit = (bool(a["hit"]) and bool(b["hit"])) if (a["hit"] is not None and b["hit"] is not None) else None
+            _, s, d = bC
+            sl, dl = s["leg"], d["leg"]
+            parlay = s["odds"] * d["minodds"]
+            dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
+            hit = (bool(s["hit"]) and dl["any"]) if (s["hit"] is not None and dl["any"] is not None) else None
             plans["C"] = {
-                "target_roi": _PL_ROI_C, "tickets": 1, "parlay_odds": round(parlay, 3),
-                "hit_roi": round(parlay, 3), "leg1": _soleg(a), "leg2": _soleg(b),
-                "hit": hit, "payout": round(parlay, 3) if hit else (0.0 if hit is not None else None),
-                "ai_consensus": True,
+                "target_roi": _PL_ROI_C, "tickets": 2, "parlay_odds": round(parlay, 3),
+                "hit_roi": round(parlay / 2, 3),
+                "single": _soleg(s),
+                "double": _pl_leg_out(dl, model),
+                "hit": hit,
+                "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3) if hit is not None else None,
             }
 
         a_sel = plans["A"]["single"]["match_id"] if plans["A"] else None
         a_dbl = plans["A"]["double"]["match_id"] if plans["A"] else None
         b_sel = {plans["B"]["leg1"]["match_id"], plans["B"]["leg2"]["match_id"]} if plans["B"] else set()
-        c_sel = {plans["C"]["leg1"]["match_id"], plans["C"]["leg2"]["match_id"]} if plans["C"] else set()
+        c_sel = ({plans["C"]["single"]["match_id"], plans["C"]["double"]["match_id"]}
+                 if plans["C"] else set())
         a_single_odds = bA[1]["odds"] if bA else None
 
         def _s_item(s):
@@ -1376,6 +1489,7 @@ async def value_analysis_parlay(
         "rules": {
             "min_n": _PL_MIN_N, "fav_min": _PL_FAV,
             "roi_A": _PL_ROI_A, "roi_B": _PL_ROI_B, "roi_C": _PL_ROI_C,
+            "c_max_odds": _PL_C_MAX_ODDS, "c_min_rate": _PL_C_MIN_RATE,
             "window_days": window_days,
             "low_leagues": list(_PL_LOW), "big5": list(_PL_BIG5),
             "ai_adjust": dict(_PL_AI_ADJ),
@@ -1419,15 +1533,21 @@ async def _pl_legs_range(db, start_day, end_day):
         hits = [_pl_pick_hit({"market": k[0], "outcome": k[1]}, diff, ln) for k in lg["keys"]]
         if any(h is None for h in hits):
             continue
+        actual = "home" if diff > 0 else ("draw" if diff == 0 else "away")
+        hhad = None
+        if ln is not None:
+            adj = diff + ln
+            hhad = "home" if adj > 0 else ("draw" if adj == 0 else "away")
         league = _league_label(m, lname)
         legs.append({
             "d": md.isoformat(), "match_id": int(m.id), "match_num": m.match_num, "league": league,
             "home": hname or m.home_team_name, "away": aname or m.away_team_name,
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
-            "score": f"{m.home_score}-{m.away_score}",
+            "score": f"{m.home_score}-{m.away_score}", "actual": actual, "hhad": hhad,
             "label": lg["label"], "keys": lg["keys"], "odds": lg["odds"],
             "hits": hits, "any": any(hits), "fav": lg["fav"], "n": lg["n"], "pref": _pl_pref(league),
             "ai_pick": ai_map.get(int(m.id)),
+            "had_odds": lg.get("had_odds"), "hhad_odds": lg.get("hhad_odds"),
         })
     return legs
 
@@ -1492,14 +1612,18 @@ def _pl_hist_row(ds, bA, bB, bC=None):
             "leg1": _hleg(a, with_hit=True), "leg2": _hleg(b, with_hit=True),
         }
     if bC:
-        _, a, b = bC
-        parlay = a["odds"] * b["odds"]
-        hit = bool(a["hit"]) and bool(b["hit"])
+        _, s, d = bC
+        sl, dl = s["leg"], d["leg"]
+        parlay = s["odds"] * d["minodds"]
+        dpay = sum(o for o, h in zip(dl["odds"], dl["hits"]) if h) if dl["any"] else 0.0
+        hit = bool(s["hit"]) and dl["any"]
         row["C"] = {
-            "parlay_odds": round(parlay, 3), "hit_roi": round(parlay, 3),
-            "hit": hit, "payout": round(parlay, 3) if hit else 0.0,
-            "leg1": _hleg(a, with_hit=True), "leg2": _hleg(b, with_hit=True),
-            "ai_consensus": True,
+            "parlay_odds": round(parlay, 3), "hit_roi": round(parlay / 2, 3),
+            "hit": hit, "payout": round((s["odds"] if s["hit"] else 0.0) * dpay, 3),
+            "single": _hleg(s),
+            "double": {"match_num": dl["match_num"], "home": dl["home"], "away": dl["away"], "league": dl["league"],
+                       "rule": dl["label"], "min_odds": d["minodds"],
+                       "ai_pick": d.get("ai_pick"), "ai_status": d.get("ai_status")},
         }
     return row
 
@@ -1510,7 +1634,7 @@ async def value_analysis_parlay_history(
     window_days: int = Query(90, description="命中率统计窗口天数（不含当天）；0=全部历史"),
     db: AsyncSession = Depends(get_db),
 ):
-    """串关方案历史：逐日按窗口建模出单（A/B）+ 结果。点击某日再调 /parlay 拿候选池详情。"""
+    """串关方案历史：逐日按窗口建模出单（A/B/C）+ 结果。点击某日再调 /parlay 拿候选池详情。"""
     days = max(1, min(days, 60))
     window_days = max(0, min(window_days, 730))
     today = datetime.now(_BEIJING).date()
@@ -1530,9 +1654,9 @@ async def value_analysis_parlay_history(
             pool = [x for x in legs if x["d"] < ds]
         model = _pl_model_from(pool)
         daylegs = by_day[ds]
-        bA, _, _ = _pl_pick(daylegs, model, True, _PL_ROI_A)
+        bA, _, doubles = _pl_pick(daylegs, model, True, _PL_ROI_A)
         bB, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_B)
-        bC, _, _ = _pl_pick(daylegs, model, False, _PL_ROI_C, ai_only=True)
+        bC, _ = _pl_pick_c(daylegs, model, doubles)
         items.append(_pl_hist_row(ds, bA, bB, bC))
     def _summ(key, tickets):
         d_ = h_ = 0
@@ -1554,6 +1678,6 @@ async def value_analysis_parlay_history(
 
     return {
         "days": days, "window_days": window_days, "count": len(items),
-        "summary": {"A": _summ("A", 2), "B": _summ("B", 1), "C": _summ("C", 1)},
+        "summary": {"A": _summ("A", 2), "B": _summ("B", 1), "C": _summ("C", 2)},
         "items": items,
     }

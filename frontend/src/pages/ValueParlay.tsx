@@ -238,14 +238,17 @@ function DetailBody({ data }: { data: VParlayResponse }) {
           <div className="bg-white border border-border rounded-xl p-4 text-sm text-ink-muted">方案B：当日无满足条件的组合</div>
         )}
         {C ? (
-          <PlanCard title="方案C · AI共识双单选" targetRoi={C.target_roi} tickets={C.tickets}
+          <PlanCard title="方案C · 高置信单选 + 双选" targetRoi={C.target_roi} tickets={C.tickets}
             parlayOdds={C.parlay_odds} hitRoi={C.hit_roi} hit={C.hit} payout={C.payout}>
-            <LegLine leg={C.leg1} kind="single" />
-            <LegLine leg={C.leg2} kind="single" />
+            <div className="text-xs text-ink-muted">单选腿（AI确认 · 命中率≥65%）</div>
+            <LegLine leg={C.single} kind="single" />
+            <div className="text-xs text-ink-muted">双选腿</div>
+            <LegLine leg={C.double} kind="double" />
           </PlanCard>
         ) : (
           <div className="bg-white border border-border rounded-xl p-4 text-sm text-ink-muted">
-            方案C：当日无 AI 共识组合（需先对当日比赛生成 AI 诊断，且 AI 与提取方向一致）
+            方案C：当日无高置信组合（需 AI 组合确认 + 单选规则命中率≥{Math.round((data.rules.c_min_rate ?? 0.65) * 100)}%
+            + 赔率≤{data.rules.c_max_odds ?? 2.5}，且串关≥{data.rules.roi_C * 2}）
           </div>
         )}
       </div>
@@ -275,7 +278,10 @@ function DetailBody({ data }: { data: VParlayResponse }) {
         规则：初盘提取 → 单选腿用原始收窄命中率 / 双选腿用原始规则命中率 → 排除高热门(竞彩最低赔&lt;1.60) →
         第三档联赛(日职/日乙/韩K)严格次选 → 两腿不同联赛优先 → 五大联赛优先 → 同命中率时主导赔率更低（隐含概率更高）优先。
         方案A ROI≥{data.rules.roi_A}（2注，串≥{data.rules.roi_A * 2}），方案B ROI≥{data.rules.roi_B}（1注，串≥{data.rules.roi_B}），
-        方案C ROI≥{data.rules.roi_C}（1注，仅取 AI 覆盖单选方向的场次）。
+        方案C ROI≥{data.rules.roi_C}（2注，串≥{data.rules.roi_C * 2}）：
+        单选取 AI 逻辑确认档（让球极端项 / 胜平负双选内市场首选），且规则命中率≥
+        {Math.round((data.rules.c_min_rate ?? 0.65) * 100)}%、赔率≤{data.rules.c_max_odds ?? 2.5}；双选复用方案A。
+        没候选就不出单，用覆盖换命中。
         <br />
         AI 融合：AI 组合与规则提取一致 +{(data.rules.ai_adjust?.exact ?? 0) * 100}pp、AI 在提取范围内收窄 +
         {(data.rules.ai_adjust?.inside ?? 0) * 100}pp、部分分歧 {(data.rules.ai_adjust?.outside ?? 0) * 100}pp、
@@ -413,7 +419,7 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
               {([
                 { k: "A", title: "方案A 汇总（单选+双选 · 2注）", s: history.summary.A },
                 { k: "B", title: "方案B 汇总（双单选 · 1注）", s: history.summary.B },
-                { k: "C", title: "方案C 汇总（AI共识 · 1注）", s: history.summary.C },
+                { k: "C", title: "方案C 汇总（高置信单选+双选 · 2注）", s: history.summary.C },
               ] as const).map(({ k, title, s }) => (
                 <div key={k} className="bg-white border border-border rounded-xl p-3">
                   <div className="font-heading font-semibold text-ink text-sm mb-1">{title}</div>
@@ -473,9 +479,9 @@ export default function ValueParlay({ date: dateProp }: { date?: string }) {
                       <td className="py-2 px-2">
                         {it.C ? (
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span className="text-indigo-600">{it.C.leg1.option}@{fmtOdds(it.C.leg1.odds)}</span>
+                            <span className="text-indigo-600">{it.C.single.option}@{fmtOdds(it.C.single.odds)}</span>
                             <span className="text-ink-muted">+</span>
-                            <span className="text-indigo-600">{it.C.leg2.option}@{fmtOdds(it.C.leg2.odds)}</span>
+                            <span>{it.C.double.rule}（双选@{fmtOdds(it.C.double.min_odds)}）</span>
                             <span>串 {fmtOdds(it.C.parlay_odds)}</span>
                             {HIT_BADGE(it.C.hit)}
                             {it.C.payout > 0 && <span className="text-emerald-600">返{it.C.payout.toFixed(2)}</span>}

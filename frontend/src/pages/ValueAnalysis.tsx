@@ -722,6 +722,7 @@ export default function ValueAnalysis() {
   const [selectedLabel, setSelectedLabel] = useState<string | null>(null);
   const [labelMatches, setLabelMatches] = useState<PredictionLabelMatchesResponse | null>(null);
   const [labelMatchesLoading, setLabelMatchesLoading] = useState(false);
+  const [labelLeague, setLabelLeague] = useState<string | null>(null);
   const [oddsMode, setOddsMode] = useState<"close" | "open">("open");
   const [statDays, setStatDays] = useState<number>(90);
   const [aiDay, setAiDay] = useState<Map<number, string | null>>(new Map());
@@ -772,6 +773,7 @@ export default function ValueAnalysis() {
     }
     let alive = true;
     setLabelMatchesLoading(true);
+    setLabelLeague(null);
     getPredictionLabelMatches({ label: selectedLabel, days: statDays, mode: oddsMode })
       .then((d) => { if (alive) setLabelMatches(d); })
       .catch(() => { if (alive) setLabelMatches(null); })
@@ -816,17 +818,18 @@ export default function ValueAnalysis() {
 
   const bumpAiDay = useCallback(() => setAiDayTick((x) => x + 1), []);
 
-  // 一键诊断当日全部（后台任务 + 轮询进度）
-  const handleBatchAi = useCallback(async () => {
+  // 一键诊断当日全部（后台任务 + 轮询进度）；rebuild=true 时强制覆盖当日已有诊断
+  const handleBatchAi = useCallback(async (rebuild = false) => {
     if (!date) return;
+    if (rebuild && !window.confirm(`将重新调用 AI 覆盖 ${date} 当天的已诊断结果，是否继续？`)) return;
     try {
-      const r = await generateAiDiagnosisBatch({ date });
+      const r = await generateAiDiagnosisBatch(rebuild ? { date, force: true, rebuild: true } : { date });
       if (!r.running) {
         toast("当日没有需要诊断的场次", "success");
         bumpAiDay();
         return;
       }
-      toast(`已排队 ${r.queued} 场，后台生成中…`, "success");
+      toast(`已排队 ${r.queued} 场，后台${rebuild ? "重测" : "生成"}中…`, "success");
       setBatch({ running: true, date, total: r.queued, done: 0, failed: 0, last_error: null });
       if (aiPollRef.current) window.clearInterval(aiPollRef.current);
       aiPollRef.current = window.setInterval(async () => {
@@ -927,16 +930,22 @@ export default function ValueAnalysis() {
     return groups.filter((g) => g.labels.length > 0);
   }, [labelStats]);
 
-  // 选中规则的实际赛果统计（胜平负 / 让球胜平负）
+  // 选中规则下的联赛筛选（默认全部联赛）
+  const filteredLabelMatches = useMemo(() => {
+    const list = labelMatches?.matches ?? [];
+    return labelLeague ? list.filter((mm) => (mm.league ?? "未知联赛") === labelLeague) : list;
+  }, [labelMatches, labelLeague]);
+
+  // 选中规则的实际赛果统计（胜平负 / 让球胜平负），随联赛筛选联动
   const labelMatchesStats = useMemo(() => {
     const had = { home: 0, draw: 0, away: 0 };
     const hhad = { home: 0, draw: 0, away: 0 };
-    (labelMatches?.matches ?? []).forEach((mm) => {
+    filteredLabelMatches.forEach((mm) => {
       if (mm.actual in had) had[mm.actual as "home" | "draw" | "away"]++;
       if (mm.hhad) hhad[mm.hhad]++;
     });
     return { had, hhad };
-  }, [labelMatches]);
+  }, [filteredLabelMatches]);
 
   // 排序后的比赛列表（default：保持接口 kickoff 顺序；hitrate：按规则命中率降序，无预测置底）
   const sortedMatches = useMemo(() => {
@@ -980,12 +989,20 @@ export default function ValueAnalysis() {
               className="border border-border rounded px-2 py-1 text-sm text-ink bg-white"
             />
             <button
-              onClick={handleBatchAi}
+              onClick={() => handleBatchAi(false)}
               disabled={!!batch?.running}
               title="按固定推理框架为当日每场比赛生成 AI 诊断"
               className="px-3 py-1 rounded text-xs font-medium bg-white border border-moss text-moss disabled:opacity-50 hover:bg-moss/5"
             >
               {batch?.running ? `AI 诊断 ${batch.done}/${batch.total}` : "AI 诊断当日全部"}
+            </button>
+            <button
+              onClick={() => handleBatchAi(true)}
+              disabled={!!batch?.running}
+              title="重新调用 AI 诊断并覆盖当天已有的诊断结果"
+              className="px-3 py-1 rounded text-xs font-medium bg-white border border-amber-500 text-amber-600 disabled:opacity-50 hover:bg-amber-50"
+            >
+              当日重测
             </button>
             <button
               onClick={handleCompute}
@@ -1229,11 +1246,54 @@ export default function ValueAnalysis() {
                       <span>让负 <b>{labelMatchesStats.hhad.away}</b></span>
                     </div>
                   </div>
-                  {labelMatches.matches.length === 0 ? (
-                    <p className="text-xs text-ink-muted">该规则近 {labelMatches.days} 天无已结算场次。</p>
+                  {(labelMatches.leagues ?? []).length > 0 && (
+                    <div className="mb-3">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-semibold text-ink">按联赛统计</span>
+                        {labelLeague && (
+                          <button
+                            onClick={() => setLabelLeague(null)}
+                            className="text-[11px] text-ink-muted hover:text-moss hover:underline"
+                          >
+                            显示全部
+                          </button>
+                        )}
+                      </div>
+                      <div className="space-y-0.5">
+                        {labelMatches.leagues.map((lg) => {
+                          const active = labelLeague === lg.league;
+                          return (
+                            <button
+                              key={lg.league}
+                              onClick={() => setLabelLeague(active ? null : lg.league)}
+                              title={active ? "取消联赛筛选" : `只看 ${lg.league}`}
+                              className={`w-full flex items-center gap-2 text-xs rounded px-1.5 py-1 transition-colors ${
+                                active ? "bg-moss/10 text-moss" : "text-ink hover:bg-highlight/40"
+                              }`}
+                            >
+                              <span className="flex-1 min-w-0 truncate text-left">{lg.league}</span>
+                              <span className="text-ink-muted shrink-0">{lg.hit}/{lg.n}</span>
+                              <span className={`font-semibold w-12 text-right shrink-0 ${active ? "text-moss" : rateColor(lg.rate)}`}>
+                                {fmtPct(lg.rate)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {labelLeague && (
+                    <div className="text-[11px] text-ink-muted mb-2">
+                      已筛选：{labelLeague} · {filteredLabelMatches.length} 场
+                    </div>
+                  )}
+                  {filteredLabelMatches.length === 0 ? (
+                    <p className="text-xs text-ink-muted">
+                      {labelLeague ? `该联赛近 ${labelMatches.days} 天无已结算场次。` : `该规则近 ${labelMatches.days} 天无已结算场次。`}
+                    </p>
                   ) : (
                     <ul className="space-y-2.5">
-                      {labelMatches.matches.map((mm, i) => (
+                      {filteredLabelMatches.map((mm, i) => (
                         <li key={i} className="text-xs border-b border-border pb-2.5 last:border-0 last:pb-0">
                           <button
                             onClick={() => openMatchDetail(mm)}

@@ -715,10 +715,11 @@ async def prediction_label_matches(
     mode: str = Query("close", description="口径：close=尾盘，open=初盘"),
     db: AsyncSession = Depends(get_db),
 ):
-    """规则标签下近 N 天赛事明细（含实际赛果）。
+    """规则标签下近 N 天赛事明细（含实际赛果）+ 联赛分组统计。
 
     mode 决定使用 prediction（尾盘）还是 prediction_open（初盘）；
     命中口径与对应档位的 /prediction-label-stats 一致（双选任一命中）。
+    返回 leagues 为该规则下按联赛聚合的命中率，供前端按联赛查看/筛选。
     """
     open_mode = (mode == "open")
     days = max(1, min(days, 365))
@@ -757,6 +758,7 @@ async def prediction_label_matches(
     jczq_map: dict[int, JczqPlayOddsSnapshot] = await _jczq_map(db, mids, desc=True)
 
     matches = []
+    league_stats: dict[str, list[int]] = {}
     n = 0
     hit = 0
     for m, hname, aname, lname in mrows:
@@ -785,11 +787,16 @@ async def prediction_label_matches(
         n += 1
         if prediction_hit:
             hit += 1
+        league = _league_label(m, lname)
+        lg_n_hit = league_stats.setdefault(league or "未知联赛", [0, 0])
+        lg_n_hit[0] += 1
+        if prediction_hit:
+            lg_n_hit[1] += 1
         matches.append({
             "match_id": mid,
             "matchday": (m.kickoff_time - timedelta(hours=12)).date().isoformat(),
             "match_num": m.match_num,
-            "league": _league_label(m, lname),
+            "league": league,
             "home": hname or None,
             "away": aname or None,
             "kickoff": m.kickoff_time.strftime("%H:%M") if m.kickoff_time else None,
@@ -808,6 +815,10 @@ async def prediction_label_matches(
         "n": n,
         "hit": hit,
         "rate": _rate(hit, n),
+        "leagues": [
+            {"league": lg, "n": v[0], "hit": v[1], "rate": _rate(v[1], v[0])}
+            for lg, v in sorted(league_stats.items(), key=lambda x: (-x[1][0], x[0]))
+        ],
         "matches": matches,
     }
 

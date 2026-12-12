@@ -1126,7 +1126,7 @@ export interface AiBatchStatus {
   failed: number;
   last_error: string | null;
 }
-export const generateAiDiagnosisBatch = (params: { date?: string; force?: boolean }) =>
+export const generateAiDiagnosisBatch = (params: { date?: string; force?: boolean; rebuild?: boolean }) =>
   api.post("/ai-diagnosis/batch", null, { params, timeout: 60000 }).then(
     (r) => r.data as { queued: number; running: boolean; date?: string },
   );
@@ -1248,6 +1248,12 @@ export interface PredictionLabelMatch {
   picks: string;
   prediction_hit: boolean;
 }
+export interface PredictionLabelLeagueStat {
+  league: string;
+  n: number;
+  hit: number;
+  rate: number | null;
+}
 export interface PredictionLabelMatchesResponse {
   label: string;
   days: number;
@@ -1255,6 +1261,7 @@ export interface PredictionLabelMatchesResponse {
   n: number;
   hit: number;
   rate: number | null;
+  leagues: PredictionLabelLeagueStat[];
   matches: PredictionLabelMatch[];
 }
 export const getPredictionLabelMatches = (params: { label: string; days?: number; mode?: "close" | "open" }) =>

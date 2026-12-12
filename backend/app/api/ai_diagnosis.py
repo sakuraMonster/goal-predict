@@ -4,7 +4,7 @@
 路由：
 - GET  /api/ai-diagnosis/evidence/{match_id}   查看证据包（调试/透明化）
 - GET  /api/ai-diagnosis/day?date=            当日已诊断列表（前端打标记）
-- POST /api/ai-diagnosis/batch?date=&force=   当日批量生成（后台任务）
+- POST /api/ai-diagnosis/batch?date=&force=&rebuild=  当日批量生成（后台任务）
 - GET  /api/ai-diagnosis/status               批量进度
 - GET  /api/ai-diagnosis/{match_id}           读取缓存
 - POST /api/ai-diagnosis/{match_id}?force=    生成/重新生成
@@ -629,14 +629,14 @@ async def generate_one(
     return _out(row)
 
 
-async def _run_batch(ids: list[int], force: bool) -> None:
+async def _run_batch(ids: list[int], force: bool, rebuild: bool = False) -> None:
     _BATCH.update({"running": True, "total": len(ids), "done": 0, "failed": 0, "last_error": None})
     pool_cache: dict = {}
     try:
         async with async_session() as db:
             for mid in ids:
                 try:
-                    await generate_one(db, mid, force, pool_cache=pool_cache)
+                    await generate_one(db, mid, force, rebuild=rebuild, pool_cache=pool_cache)
                     _BATCH["done"] += 1
                 except LLMNotConfigured as e:
                     _BATCH["last_error"] = str(e)
@@ -746,6 +746,7 @@ async def ai_batch(
     background: BackgroundTasks,
     date: str | None = Query(None),
     force: bool = Query(False),
+    rebuild: bool = Query(False, description="强制重新调用 LLM（忽略证据包哈希），用于当日重测覆盖"),
     limit: int = Query(40, ge=1, le=60),
     db: AsyncSession = Depends(get_db),
 ):
@@ -761,7 +762,7 @@ async def ai_batch(
     start = datetime.combine(day, datetime.min.time()) + timedelta(hours=12)
     end = start + timedelta(days=1)
     ids = [int(m.id) for m, *_ in await _query_matches(db, start, end)][:limit]
-    if not force and ids:
+    if not force and not rebuild and ids:
         cfg = llm_config()
         done = set((await db.execute(
             select(AiDiagnosis.match_id).where(
@@ -774,7 +775,7 @@ async def ai_batch(
     if not ids:
         return {"queued": 0, "running": False, "date": day.isoformat()}
     _BATCH.update({"date": day.isoformat()})
-    background.add_task(_run_batch, ids, force)
+    background.add_task(_run_batch, ids, force, rebuild)
     return {"queued": len(ids), "running": True, "date": day.isoformat()}
 
 
